@@ -206,16 +206,24 @@ impl Provider for GoProvider {
     }
 }
 
-pub fn detect_providers() -> Vec<Box<dyn Provider>> {
+pub fn detect_providers(priority: Option<&[String]>) -> Vec<Box<dyn Provider>> {
     let candidates: Vec<Box<dyn Provider>> = vec![
-        Box::new(BrewProvider),
-        Box::new(AptProvider),
-        Box::new(CargoProvider),
-        Box::new(PipProvider),
-        Box::new(NpmProvider),
-        Box::new(GoProvider),
+        Box::new(BrewProvider) as Box<dyn Provider>,
+        Box::new(AptProvider) as Box<dyn Provider>,
+        Box::new(CargoProvider) as Box<dyn Provider>,
+        Box::new(PipProvider) as Box<dyn Provider>,
+        Box::new(NpmProvider) as Box<dyn Provider>,
+        Box::new(GoProvider) as Box<dyn Provider>,
     ];
-    candidates.into_iter().filter(|p| p.available()).collect()
+    let mut available: Vec<Box<dyn Provider>> = candidates.into_iter().filter(|p| p.available()).collect();
+    if let Some(order) = priority {
+        available.sort_by(|a, b| {
+            let ai = order.iter().position(|s| s == a.name()).unwrap_or(usize::MAX);
+            let bi = order.iter().position(|s| s == b.name()).unwrap_or(usize::MAX);
+            ai.cmp(&bi)
+        });
+    }
+    available
 }
 
 fn which(cmd: &str) -> bool {
@@ -232,4 +240,45 @@ fn run(cmd: &str, args: &[&str]) -> Result<()> {
         anyhow::bail!("{} failed with exit code {:?}", cmd, status.code());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_providers_with_priority_sorts() {
+        let priority = vec!["go".into(), "npm".into(), "pip".into()];
+        let providers = detect_providers(Some(&priority));
+        let names: Vec<&str> = providers.iter().map(|p| p.name()).collect();
+        // only available providers appear; order must match priority for those present
+        for pair in names.windows(2) {
+            let ai = priority.iter().position(|s| s == pair[0]);
+            let bi = priority.iter().position(|s| s == pair[1]);
+            if let (Some(a), Some(b)) = (ai, bi) {
+                assert!(a <= b, "{} should come before {}", pair[0], pair[1]);
+            }
+        }
+    }
+
+    #[test]
+    fn detect_providers_no_priority_does_not_crash() {
+        let providers = detect_providers(None);
+        let _names: Vec<&str> = providers.iter().map(|p| p.name()).collect();
+        assert!(providers.len() < 10); // just verify it returns something sane
+    }
+
+    #[test]
+    fn pip_provider_pip_cmd_returns_pip_or_pip3() {
+        let p = PipProvider;
+        let cmd = p.pip_cmd();
+        assert!(cmd == "pip" || cmd == "pip3");
+    }
+
+    #[test]
+    fn go_uninstall_always_bails() {
+        let p = GoProvider;
+        let result = p.uninstall("anything");
+        assert!(result.is_err());
+    }
 }

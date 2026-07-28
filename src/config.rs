@@ -1,15 +1,15 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 
-#[allow(dead_code)]
 #[derive(Debug, Deserialize, Default)]
 pub struct Config {
     pub provider_priority: Option<Vec<String>>,
+    #[allow(dead_code)]
     pub sync_interval_hours: Option<u64>,
+    #[allow(dead_code)]
     pub theme: Option<String>,
 }
 
-#[allow(dead_code)]
 impl Config {
     pub fn load() -> Self {
         let path = config_path();
@@ -31,7 +31,6 @@ impl Config {
     }
 }
 
-#[allow(dead_code)]
 fn config_path() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
     let dir = base.join("tui-store");

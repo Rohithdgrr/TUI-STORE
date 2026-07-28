@@ -50,8 +50,9 @@ pub fn parse(path: &str) -> Result<ValidatedManifest> {
     let categories = m.categories.unwrap_or_default();
     let platforms = m.platforms.unwrap_or_default();
 
+    let v = m.version.clone();
     Ok(ValidatedManifest {
-        version: m.version,
+        version: v.clone(),
         checksum: None,
         app: App {
             id: m.name.clone(),
@@ -71,6 +72,7 @@ pub fn parse(path: &str) -> Result<ValidatedManifest> {
             install_commands,
             icon_url: m.icon,
             screenshots: m.screenshots.unwrap_or_default(),
+            version: v,
         },
     })
 }
