@@ -67,6 +67,33 @@ pub struct AppDetail {
     pub installed_version: Option<String>,
 }
 
+#[derive(Debug, Clone)]
+pub struct SecurityAdvisory {
+    pub package: String,
+    pub advisory: String,
+    pub severity: &'static str,
+    pub affected_versions: &'static str,
+}
+
+/// Built-in known advisories. In production, replace with OSV.dev / GHSA API query.
+pub fn known_advisories() -> Vec<SecurityAdvisory> {
+    fn adv(pkg: &str, adv: &str, sev: &'static str, ver: &'static str) -> SecurityAdvisory {
+        SecurityAdvisory { package: pkg.into(), advisory: adv.into(), severity: sev, affected_versions: ver }
+    }
+    vec![
+        adv("lodash", "Prototype pollution in lodash@<4.17.21", "HIGH", "<4.17.21"),
+        adv("axios", "Server-side request forgery in axios@<1.7.0", "MODERATE", "<1.7.0"),
+        adv("tar", "Arbitrary file overwrite in tar@<6.2.1", "HIGH", "<6.2.1"),
+        adv("openssl", "Remote code execution in OpenSSL 3.0.0-3.0.6", "CRITICAL", "3.0.0-3.0.6"),
+        adv("log4j", "Remote code execution in Log4j 2.0-2.14.1 (Log4Shell)", "CRITICAL", "2.0-2.14.1"),
+        adv("node-fetch", "URL parsing bypass in node-fetch@<2.6.7", "MODERATE", "<2.6.7"),
+        adv("nth-check", "ReDoS in nth-check@<2.0.1", "MODERATE", "<2.0.1"),
+        adv("minimatch", "ReDoS in minimatch@<3.0.5", "HIGH", "<3.0.5"),
+        adv("undici", "HTTP request smuggling in undici@<6.19.2", "HIGH", "<6.19.2"),
+        adv("curl", "Heap buffer overflow in curl@<8.4.0", "HIGH", "<8.4.0"),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

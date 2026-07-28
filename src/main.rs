@@ -12,6 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
 use ratatui::Frame;
+use std::collections::HashSet;
 use std::io;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
@@ -66,6 +67,7 @@ fn run_cli(cmd: Commands) -> anyhow::Result<()> {
                     println!("Installing {} via {}...", app.name, p.name());
                     p.install(&cmd)?;
                     cache.set_installed(&app.id, Some("latest"))?;
+                    let _ = cache.record_version(&app.id, &app.version);
                     println!("✓ {} installed", app.name);
                     return Ok(());
                 }
@@ -114,6 +116,12 @@ fn run_cli(cmd: Commands) -> anyhow::Result<()> {
             println!("  i         Install app");
             println!("  x         Uninstall app");
             println!("  c         Filter by category");
+            println!("  f         Toggle favorite");
+            println!("  v         View version history");
+            println!("  S         Show screenshot (chafa/kitty)");
+            println!("  F         View favorites");
+            println!("  h         View install history");
+            println!("  h         View install history");
             println!("  s         Show installed list");
             println!("  u         Update all installed");
             println!("  ?         Toggle help");
@@ -164,6 +172,10 @@ fn run_tui() -> anyhow::Result<()> {
     ];
     cache.init_recent()?;
     let search_history = cache.get_recent_searches().unwrap_or_default();
+    cache.init_favorites()?;
+    cache.init_history()?;
+    let favorites: HashSet<String> = cache.get_favorites().unwrap_or_default().into_iter().collect();
+    let history = cache.get_history().unwrap_or_default();
     let mut state = TuiState {
         provider_priority,
         search_history,
@@ -173,6 +185,8 @@ fn run_tui() -> anyhow::Result<()> {
         selected_search: 0,
         selected_installed: 0,
         selected_category: 0,
+        selected_favorite: 0,
+        selected_history: 0,
         category: None,
         mode: Mode::Search,
         detail_app: None,
@@ -193,6 +207,8 @@ fn run_tui() -> anyhow::Result<()> {
         pending_is_install: false,
         readme_cache: std::collections::HashMap::new(),
         readme_rx: None,
+        favorites,
+        history,
     };
 
     loop {
@@ -239,6 +255,15 @@ fn run_tui() -> anyhow::Result<()> {
                             KeyCode::Char('u') if !state.operation_in_progress => { state.update_all(&cache); }
                             KeyCode::Char('c') => state.show_category_picker = !state.show_category_picker,
                             KeyCode::Char('s') => { state.mode = Mode::Installed; state.selected_installed = 0; }
+                            KeyCode::Char('f') => {
+                                if let Some(app) = state.results.get(state.selected_search) {
+                                    let fav = cache.toggle_favorite(&app.id).unwrap_or(false);
+                                    if fav { state.favorites.insert(app.id.clone()); } else { state.favorites.remove(&app.id); }
+                                    state.status = if fav { format!("♥ {} favorited", app.name) } else { format!("♡ {} unfavorited", app.name) };
+                                }
+                            }
+                            KeyCode::Char('h') => { state.history = cache.get_history().unwrap_or_default(); state.selected_history = 0; state.mode = Mode::History; }
+                            KeyCode::Char('F') => { state.mode = Mode::Favorites; state.selected_favorite = 0; }
                             KeyCode::Enter => {
                                 let app = state.results.get(state.selected_search).cloned();
                                 if let Some(a) = app {
@@ -264,6 +289,28 @@ fn run_tui() -> anyhow::Result<()> {
                             if state.installed.iter().any(|x| x.id == a.id) {
                                 state.confirm_msg = Some(format!("Uninstall {}?", a.name));
                             }
+                        }
+                    }
+                    KeyCode::Char('f') => {
+                        if let Some(ref a) = state.detail_app {
+                            let fav = cache.toggle_favorite(&a.id).unwrap_or(false);
+                            if fav { state.favorites.insert(a.id.clone()); } else { state.favorites.remove(&a.id); }
+                            state.status = if fav { format!("♥ {} favorited", a.name) } else { format!("♡ {} unfavorited", a.name) };
+                        }
+                    }
+                    KeyCode::Char('v') => {
+                        if let Some(ref a) = state.detail_app {
+                            let v = cache.get_versions(&a.id).unwrap_or_default();
+                            if v.is_empty() { state.status = "No version history for this app".into(); }
+                            else {
+                                let list: Vec<String> = v.iter().map(|(ver, ts)| format!("v{} ({})", ver, &ts[..10])).collect();
+                                state.status = format!("Version history: {}", list.join("  →  "));
+                            }
+                        }
+                    }
+                    KeyCode::Char('S') => {
+                        if let Some(ref a) = state.detail_app {
+                            if let Some(url) = a.screenshots.first() { show_screenshot(url); }
                         }
                     }
                     KeyCode::Up | KeyCode::Char('k') => state.detail_scroll = state.detail_scroll.saturating_sub(1),
@@ -304,8 +351,46 @@ fn run_tui() -> anyhow::Result<()> {
                         let app = state.installed.get(state.selected_installed).cloned();
                         if let Some(a) = app { state.confirm_msg = Some(format!("Uninstall {}?", a.name)); }
                     }
+                    KeyCode::Char('f') => {
+                        if let Some(app) = state.installed.get(state.selected_installed) {
+                            let fav = cache.toggle_favorite(&app.id).unwrap_or(false);
+                            if fav { state.favorites.insert(app.id.clone()); } else { state.favorites.remove(&app.id); }
+                            state.status = if fav { format!("♥ {} favorited", app.name) } else { format!("♡ {} unfavorited", app.name) };
+                        }
+                    }
                     KeyCode::Up | KeyCode::Char('k') => state.selected_installed = state.selected_installed.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => state.selected_installed = state.selected_installed.saturating_add(1).min(state.installed.len().saturating_sub(1)),
+                    _ => {}
+                },
+                Mode::Favorites => {
+                    let fav_list: Vec<String> = state.favorites.iter().cloned().collect();
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Char('q') => state.mode = Mode::Search,
+                        KeyCode::Enter => {
+                            if let Some(id) = fav_list.get(state.selected_favorite) {
+                                if let Ok(Some(a)) = cache.get_app(id) {
+                                    state.fetch_readme(&a);
+                                    state.detail_app = Some(a); state.detail_scroll = 0; state.mode = Mode::Detail;
+                                }
+                            }
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => state.selected_favorite = state.selected_favorite.saturating_sub(1),
+                        KeyCode::Down | KeyCode::Char('j') => state.selected_favorite = state.selected_favorite.saturating_add(1).min(state.favorites.len().saturating_sub(1)),
+                        KeyCode::Char('f') => {
+                            if let Some(id) = fav_list.get(state.selected_favorite) {
+                                let _ = cache.toggle_favorite(id);
+                                state.favorites.remove(id);
+                                state.status = "♡ removed from favorites".into();
+                                state.selected_favorite = state.selected_favorite.min(state.favorites.len().saturating_sub(1));
+                            }
+                        }
+                        _ => {}
+                    }
+                },
+                Mode::History => match key.code {
+                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('h') => state.mode = Mode::Search,
+                    KeyCode::Up | KeyCode::Char('k') => state.selected_history = state.selected_history.saturating_sub(1),
+                    KeyCode::Down | KeyCode::Char('j') => state.selected_history = state.selected_history.saturating_add(1).min(state.history.len().saturating_sub(1)),
                     _ => {}
                 },
                 Mode::Help => match key.code {
@@ -367,7 +452,7 @@ fn run_tui() -> anyhow::Result<()> {
 }
 
 #[derive(PartialEq)]
-enum Mode { Search, Detail, Confirm, Progress, Installed, Help }
+enum Mode { Search, Detail, Confirm, Progress, Installed, Help, Favorites, History }
 #[derive(PartialEq)]
 enum InputMode { Normal, Search }
 
@@ -380,6 +465,8 @@ struct TuiState {
     selected_search: usize,
     selected_installed: usize,
     selected_category: usize,
+    selected_favorite: usize,
+    selected_history: usize,
     category: Option<String>,
     mode: Mode,
     detail_app: Option<models::App>,
@@ -400,6 +487,8 @@ struct TuiState {
     pending_is_install: bool,
     readme_cache: std::collections::HashMap<String, String>,
     readme_rx: Option<mpsc::Receiver<(String, String)>>,
+    favorites: HashSet<String>,
+    history: Vec<(String, String, String, bool, String)>,
 }
 
 impl TuiState {
@@ -432,13 +521,21 @@ impl TuiState {
                 if ok { self.install_output.push((format!("✓ {}", label), false)); self.status = format!("✓ {}", label); }
                 else { self.install_output.push((format!("✗ {}", label), true)); self.status = format!("✗ {}", label); }
                 if let Some(ref id) = self.pending_app_id.clone() {
+                    let aname = self.results.iter().find(|a| a.id == *id).map(|a| a.name.clone()).unwrap_or_default();
                     if self.pending_is_install && ok {
                         let _ = cache.set_installed(id, Some("latest"));
                         let a = self.results.iter().find(|a| a.id == *id).cloned();
-                        if let Some(a) = a { if !self.installed.iter().any(|x| x.id == a.id) { self.installed.push(a); } }
+                        if let Some(ref a) = a {
+                            let _ = cache.record_version(id, &a.version);
+                            if !self.installed.iter().any(|x| x.id == a.id) { self.installed.push(a.clone()); }
+                        }
+                        let _ = cache.add_history(id, &aname, "install", true, None);
                     } else if !self.pending_is_install && ok {
                         let _ = cache.set_uninstalled(id);
                         self.installed.retain(|a| a.id != *id);
+                        let _ = cache.add_history(id, &aname, "uninstall", true, None);
+                    } else {
+                        let _ = cache.add_history(id, &aname, if self.pending_is_install { "install" } else { "uninstall" }, false, Some(&self.status));
                     }
                 }
                 self.output_rx = None;
@@ -619,6 +716,18 @@ fn validate_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn has_advisory(name: &str) -> bool {
+    models::known_advisories().iter().any(|a| name.to_lowercase().contains(&a.package.to_lowercase()))
+}
+
+fn show_screenshot(url: &str) {
+    let child = Command::new("chafa").arg(url).stdout(Stdio::inherit()).stderr(Stdio::null()).spawn();
+    if child.and_then(|mut c| c.wait()).is_ok() { return; }
+    let child = Command::new("kitty").args(["icat", "--align=left", url]).stdout(Stdio::inherit()).stderr(Stdio::null()).spawn();
+    if child.and_then(|mut c| c.wait()).is_ok() { return; }
+    println!("Screenshot: {}", url);
+}
+
 fn format_rating(rating: f32) -> String {
     let r = rating.clamp(0.0, 5.0);
     let full = r.floor() as usize;
@@ -641,6 +750,8 @@ fn render(f: &mut Frame, state: &TuiState) {
         Mode::Confirm => render_confirm(f, state),
         Mode::Progress => render_output(f, state),
         Mode::Installed => render_installed(f, state),
+        Mode::Favorites => render_favorites(f, state),
+        Mode::History => render_history(f, state),
         Mode::Help => render_help(f, state),
     }
 }
@@ -655,8 +766,8 @@ fn render_search(f: &mut Frame, state: &TuiState) {
     let header = if state.input_mode == InputMode::Search {
         format!("🔍 Search: {}█", state.query)
     } else {
-        format!("▶ tui-store  [{}]  {} results  {} installed  |  /search  i:nstall  c:ategory  ?:help  q:quit",
-            cat, state.results.len(), state.installed.len())
+        format!("▶ tui-store  [{}]  {} results  {} installed  ♥{}  |  /search  i:nstall  c:ategory  f:av  h:istory  ?:help  q:quit",
+            cat, state.results.len(), state.installed.len(), state.favorites.len())
     };
     f.render_widget(
         Paragraph::new(header).style(Style::default().fg(
@@ -676,13 +787,16 @@ fn render_search(f: &mut Frame, state: &TuiState) {
     let width = area.width as usize;
     let items: Vec<ListItem> = state.results.iter().enumerate().map(|(i, app)| {
         let checked = state.installed.iter().any(|a| a.id == app.id);
-        let prefix = if checked { "✓ " } else { "  " };
+        let favorited = state.favorites.contains(&app.id);
+        let prefix = if checked { "✓ " } else if favorited { "♥ " } else { "  " };
         let v = if app.verified { " ✅" } else { "" };
-        let max_summary = width.saturating_sub(22);
-        let content = format!("{}{}  {}  {}{}", prefix, app.name, format_rating(app.rating), truncate(&app.summary, max_summary), v);
+        let w = if has_advisory(&app.name) { " ⚠" } else { "" };
+        let max_summary = width.saturating_sub(26);
+        let content = format!("{}{}  {}  {}{}{}", prefix, app.name, format_rating(app.rating), truncate(&app.summary, max_summary), v, w);
         let style = if i == state.selected_search {
             Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
         } else if checked { Style::default().fg(Color::Green) }
+        else if favorited { Style::default().fg(Color::Magenta) }
         else { Style::default() };
         ListItem::new(Text::from(Span::styled(content, style)))
     }).collect();
@@ -741,7 +855,8 @@ fn render_detail(f: &mut Frame, state: &TuiState) {
         .split(f.size());
 
     let installed = state.installed.iter().any(|a| a.id == app.id);
-    let title = format!(" {} v{} {}  {}", app.name, app.version, if app.verified { "✅" } else { "" }, if installed { "[installed]" } else { "" });
+    let has_adv = has_advisory(&app.name);
+    let title = format!(" {} v{} {}  {}  {}", app.name, app.version, if app.verified { "✅" } else { "" }, if installed { "[installed]" } else { "" }, if has_adv { "⚠ VULNERABLE" } else { "" });
     f.render_widget(
         Paragraph::new(title).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
             .block(Block::default().borders(Borders::ALL)),
@@ -757,10 +872,19 @@ fn render_detail(f: &mut Frame, state: &TuiState) {
     if !app.categories.is_empty() { info.push(Span::raw(format!("Categories: {}\n", app.categories.join(", ")))); }
     if !app.keywords.is_empty() { info.push(Span::raw(format!("Tags: {}\n", app.keywords.join(", ")))); }
     if !app.platforms.is_empty() { info.push(Span::raw(format!("Platforms: {}\n", app.platforms.join(", ")))); }
+    if has_adv {
+        let all = models::known_advisories();
+        for a in all.iter().filter(|a| app.name.to_lowercase().contains(&a.package.to_lowercase())) {
+            info.push(Span::styled(format!("\n⚠ {}  [{}]  Affects: {}", a.advisory, a.severity, a.affected_versions), Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)));
+        }
+    }
     info.push(Span::raw(format!("\n{}", app.description)));
     if let Some(readme) = state.readme_cache.get(&app.id) {
         info.push(Span::raw("\n\n── README ──\n"));
         info.push(Span::raw(readme));
+    }
+    if !app.screenshots.is_empty() {
+        info.push(Span::styled("\n── Screenshots ── [S] to view", Style::default().fg(Color::Blue)));
     }
 
     f.render_widget(
@@ -771,6 +895,8 @@ fn render_detail(f: &mut Frame, state: &TuiState) {
 
     let mut footer = "[Esc] Back  ".to_string();
     if installed { footer.push_str("[x] Uninstall  "); } else { footer.push_str("[i] Install  "); }
+    footer.push_str("[f] Favorite  [v] Versions  ");
+    if !app.screenshots.is_empty() { footer.push_str("[S] Screenshot  "); }
     footer.push_str("↑↓ PgUp PgDn scroll");
     if !state.status.is_empty() { footer.push_str(&format!("  |  {}", state.status)); }
     f.render_widget(Paragraph::new(footer).style(Style::default().fg(Color::DarkGray)), chunks[2]);
@@ -822,7 +948,67 @@ fn render_installed(f: &mut Frame, state: &TuiState) {
             List::new(items).block(Block::default().borders(Borders::ALL).title(" Installed ")),
             chunks[1]);
     }
-    f.render_widget(Paragraph::new("[s] Search  [x] Uninstall  ↑↓ navigate").style(Style::default().fg(Color::DarkGray)), chunks[2]);
+    f.render_widget(Paragraph::new("[s] Search  [x] Uninstall  [f] Favorite  ↑↓ navigate").style(Style::default().fg(Color::DarkGray)), chunks[2]);
+}
+
+fn render_favorites(f: &mut Frame, state: &TuiState) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(1), Constraint::Length(1)])
+        .split(f.size());
+    f.render_widget(
+        Paragraph::new("♥ Favorites").style(Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD))
+            .block(Block::default().borders(Borders::ALL)),
+        chunks[0]);
+    if state.favorites.is_empty() {
+        f.render_widget(
+            Paragraph::new("No favorites yet. Press f on any app to add it.").style(Style::default().fg(Color::DarkGray))
+                .block(Block::default().borders(Borders::ALL).title(" Favorites ")),
+            chunks[1]);
+    } else {
+        let fav_ids: Vec<&str> = { let mut v: Vec<&str> = state.favorites.iter().map(|s| s.as_str()).collect(); v.sort(); v };
+        let items: Vec<ListItem> = fav_ids.iter().enumerate().map(|(i, id)| {
+            let style = if i == state.selected_favorite {
+                Style::default().fg(Color::Black).bg(Color::Magenta).add_modifier(Modifier::BOLD)
+            } else { Style::default().fg(Color::Magenta) };
+            ListItem::new(Text::from(Span::styled(format!("♥  {}", id), style)))
+        }).collect();
+        f.render_widget(List::new(items).block(Block::default().borders(Borders::ALL).title(" Favorites ")), chunks[1]);
+    }
+    f.render_widget(Paragraph::new("[f] Unfavorite  [Enter] View  [Esc] Back  ↑↓ navigate").style(Style::default().fg(Color::DarkGray)), chunks[2]);
+}
+
+fn render_history(f: &mut Frame, state: &TuiState) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(3), Constraint::Min(1), Constraint::Length(1)])
+        .split(f.size());
+    f.render_widget(
+        Paragraph::new("📋 Install History").style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
+            .block(Block::default().borders(Borders::ALL)),
+        chunks[0]);
+    if state.history.is_empty() {
+        f.render_widget(
+            Paragraph::new("No history yet.").style(Style::default().fg(Color::DarkGray))
+                .block(Block::default().borders(Borders::ALL).title(" History ")),
+            chunks[1]);
+    } else {
+        let items: Vec<ListItem> = state.history.iter().enumerate().map(|(i, (_, name, action, ok, time))| {
+            let icon = if *ok { "✓" } else { "✗" };
+            let (fg, act) = match action.as_str() {
+                "install" => (Color::Green, "install"),
+                "uninstall" => (Color::Red, "uninstall"),
+                _ => (Color::Yellow, action.as_str()),
+            };
+            let style = if i == state.selected_history {
+                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+            } else { Style::default().fg(fg) };
+            let ts: &str = time.split('.').next().unwrap_or(time);
+            ListItem::new(Text::from(Span::styled(format!("{} {} {}  {}", icon, act, name, ts), style)))
+        }).collect();
+        f.render_widget(List::new(items).block(Block::default().borders(Borders::ALL).title(" History ")), chunks[1]);
+    }
+    f.render_widget(Paragraph::new("[h/Esc] Back  ↑↓ navigate").style(Style::default().fg(Color::DarkGray)), chunks[2]);
 }
 
 fn render_output(f: &mut Frame, state: &TuiState) {
@@ -857,24 +1043,30 @@ fn render_output(f: &mut Frame, state: &TuiState) {
 fn render_help(f: &mut Frame, state: &TuiState) {
     let area = f.size();
     let (title, lines) = if state.help_page == 0 {
-        (" Search Help ", vec![
+            (" Search Help ", vec![
             "/          Focus search input", "g / Home   Jump to first result",
             "G / End    Jump to last result", "↑/k       Scroll up",
             "↓/j       Scroll down", "Enter     Open app detail",
             "i         Install app", "c         Filter by category",
+            "f         Toggle favorite", "h         Install history",
             "s         Show installed list", "u         Update all installed",
             "?         Toggle help", "q / Esc   Quit",
-            "", "→ for installed help",
+            "", "→ for installed / detail / confirm help",
         ])
     } else {
-        (" Installed / Detail / Confirm Help ", vec![
+            (" Installed / Detail / Favorites / History / Confirm Help ", vec![
             "--- INSTALLED ---", "s / Esc   Back to search",
-            "x         Uninstall selected", "↑/k       Navigate up",
-            "↓/j       Navigate down", "",
+            "x         Uninstall selected", "f         Toggle favorite",
+            "↑/k       Navigate up", "↓/j       Navigate down", "",
             "--- DETAIL ---", "i         Install this app",
-            "x         Uninstall this app", "↑/k       Scroll description",
-            "↓/j       Scroll description", "PgUp/Dn   Page scroll",
+            "x         Uninstall this app", "f         Toggle favorite",
+            "v         Version history / rollback", "S         Show screenshot",
+            "↑/k       Scroll description", "↓/j       Scroll description",
+            "PgUp/Dn   Page scroll", "Esc       Back", "",
+            "--- FAVORITES ---", "f         Unfavorite", "Enter     View app",
             "Esc       Back", "",
+            "--- HISTORY ---", "h / Esc   Back", "↑/k       Navigate",
+            "↓/j       Navigate", "",
             "--- CONFIRM ---", "y / Enter Confirm action",
             "n / Esc   Cancel",
         ])

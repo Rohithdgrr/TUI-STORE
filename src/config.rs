@@ -24,7 +24,7 @@ impl Config {
     }
 
     pub fn provider_order(&self) -> Vec<String> {
-        const DEFAULT: &[&str] = &["cargo", "brew", "apt", "pip", "npm", "go"];
+        const DEFAULT: &[&str] = &["cargo", "brew", "apt", "pacman", "dnf", "snap", "flatpak", "pip", "npm", "go", "winget", "choco"];
         self.provider_priority
             .clone()
             .unwrap_or_else(|| DEFAULT.iter().map(|s| s.to_string()).collect())

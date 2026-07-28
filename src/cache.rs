@@ -47,7 +47,14 @@ impl Cache {
             CREATE VIRTUAL TABLE IF NOT EXISTS apps_fts USING fts5(
                 name, summary, description, keywords,
                 content='apps', content_rowid='rowid'
-            );",
+            );
+            CREATE TABLE IF NOT EXISTS versions (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                app_id TEXT NOT NULL,
+                version TEXT NOT NULL,
+                installed_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_versions_app ON versions(app_id);",
         )?;
         Ok(())
     }
@@ -159,10 +166,107 @@ impl Cache {
         Ok(())
     }
 
+    pub fn record_version(&self, id: &str, version: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO versions (app_id, version) VALUES (?1, ?2)",
+            [id, version],
+        )?;
+        self.conn.execute(
+            "DELETE FROM versions WHERE id NOT IN (SELECT id FROM versions WHERE app_id = ?1 ORDER BY id DESC LIMIT 20)",
+            [id],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_versions(&self, id: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT version, installed_at FROM versions WHERE app_id = ?1 ORDER BY id DESC LIMIT 20"
+        )?;
+        let rows = stmt.query_map([id], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(rows.filter_map(|r| r.ok()).collect())
+    }
+
     pub fn app_count(&self) -> Result<u32> {
         self.conn
             .query_row("SELECT COUNT(*) FROM apps", [], |r| r.get(0))
             .map_err(Into::into)
+    }
+
+    pub fn init_favorites(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS favorites (
+                app_id TEXT PRIMARY KEY,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );"
+        )?;
+        Ok(())
+    }
+
+    pub fn toggle_favorite(&self, id: &str) -> Result<bool> {
+        let existing: bool = self.conn.query_row(
+            "SELECT 1 FROM favorites WHERE app_id = ?1", [id], |_| Ok(true)
+        ).unwrap_or(false);
+        if existing {
+            self.conn.execute("DELETE FROM favorites WHERE app_id = ?1", [id])?;
+            Ok(false) // now not favorited
+        } else {
+            self.conn.execute("INSERT INTO favorites (app_id) VALUES (?1)", [id])?;
+            Ok(true)
+        }
+    }
+
+    pub fn get_favorites(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT app_id FROM favorites ORDER BY created_at DESC")?;
+        let ids = stmt.query_map([], |r| r.get(0))?
+            .filter_map(|r| r.ok())
+            .collect();
+        Ok(ids)
+    }
+
+    pub fn init_history(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS install_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                app_id TEXT NOT NULL,
+                app_name TEXT NOT NULL DEFAULT '',
+                action TEXT NOT NULL,
+                success INTEGER NOT NULL DEFAULT 1,
+                details TEXT,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );"
+        )?;
+        Ok(())
+    }
+
+    pub fn add_history(&self, app_id: &str, app_name: &str, action: &str, success: bool, details: Option<&str>) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO install_history (app_id, app_name, action, success, details) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![app_id, app_name, action, success as i32, details],
+        )?;
+        self.conn.execute(
+            "DELETE FROM install_history WHERE id NOT IN (SELECT id FROM install_history ORDER BY id DESC LIMIT 100)",
+            [],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_history(&self) -> Result<Vec<(String, String, String, bool, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT app_id, app_name, action, success, created_at FROM install_history ORDER BY id DESC LIMIT 50"
+        )?;
+        let rows = stmt.query_map([], |r| {
+            let app_id: String = r.get(0)?;
+            let app_name: String = r.get(1)?;
+            let action: String = r.get(2)?;
+            let success: bool = r.get::<_, i32>(3)? != 0;
+            let created_at: String = r.get(4)?;
+            Ok((app_id, app_name, action, success, created_at))
+        })?
+        .filter_map(|r| r.ok())
+        .collect();
+        Ok(rows)
     }
 
     pub fn init_recent(&self) -> Result<()> {

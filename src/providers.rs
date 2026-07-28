@@ -206,14 +206,104 @@ impl Provider for GoProvider {
     }
 }
 
+pub struct PacmanProvider;
+
+impl Provider for PacmanProvider {
+    fn name(&self) -> &str { "pacman" }
+    fn available(&self) -> bool { which("pacman") }
+    fn install(&self, pkg: &str) -> Result<()> { run("sudo", &["pacman", "-S", "--noconfirm", pkg]) }
+    fn uninstall(&self, pkg: &str) -> Result<()> { run("sudo", &["pacman", "-R", "--noconfirm", pkg]) }
+    fn update(&self, pkg: &str) -> Result<()> { run("sudo", &["pacman", "-S", "--noconfirm", pkg]) }
+    fn list_installed(&self) -> Result<Vec<String>> {
+        let out = Command::new("pacman").args(["-Q"]).output()?;
+        Ok(String::from_utf8_lossy(&out.stdout).lines().filter_map(|l| l.split_whitespace().next().map(String::from)).collect())
+    }
+}
+
+pub struct DnfProvider;
+
+impl Provider for DnfProvider {
+    fn name(&self) -> &str { "dnf" }
+    fn available(&self) -> bool { which("dnf") }
+    fn install(&self, pkg: &str) -> Result<()> { run("sudo", &["dnf", "install", "-y", pkg]) }
+    fn uninstall(&self, pkg: &str) -> Result<()> { run("sudo", &["dnf", "remove", "-y", pkg]) }
+    fn update(&self, pkg: &str) -> Result<()> { run("sudo", &["dnf", "update", "-y", pkg]) }
+    fn list_installed(&self) -> Result<Vec<String>> {
+        let out = Command::new("dnf").args(["list", "--installed"]).output()?;
+        Ok(String::from_utf8_lossy(&out.stdout).lines().skip(1).filter_map(|l| l.split('.').next().map(String::from)).collect())
+    }
+}
+
+pub struct SnapProvider;
+
+impl Provider for SnapProvider {
+    fn name(&self) -> &str { "snap" }
+    fn available(&self) -> bool { which("snap") }
+    fn install(&self, pkg: &str) -> Result<()> { run("snap", &["install", pkg]) }
+    fn uninstall(&self, pkg: &str) -> Result<()> { run("snap", &["remove", pkg]) }
+    fn update(&self, pkg: &str) -> Result<()> { run("snap", &["refresh", pkg]) }
+    fn list_installed(&self) -> Result<Vec<String>> {
+        let out = Command::new("snap").args(["list"]).output()?;
+        Ok(String::from_utf8_lossy(&out.stdout).lines().skip(1).filter_map(|l| l.split_whitespace().next().map(String::from)).collect())
+    }
+}
+
+pub struct FlatpakProvider;
+
+impl Provider for FlatpakProvider {
+    fn name(&self) -> &str { "flatpak" }
+    fn available(&self) -> bool { which("flatpak") }
+    fn install(&self, pkg: &str) -> Result<()> { run("flatpak", &["install", "-y", pkg]) }
+    fn uninstall(&self, pkg: &str) -> Result<()> { run("flatpak", &["uninstall", "-y", pkg]) }
+    fn update(&self, pkg: &str) -> Result<()> { run("flatpak", &["update", "-y", pkg]) }
+    fn list_installed(&self) -> Result<Vec<String>> {
+        let out = Command::new("flatpak").args(["list", "--columns=application"]).output()?;
+        Ok(String::from_utf8_lossy(&out.stdout).lines().skip(1).map(|s| s.trim().to_string()).collect())
+    }
+}
+
+pub struct WingetProvider;
+
+impl Provider for WingetProvider {
+    fn name(&self) -> &str { "winget" }
+    fn available(&self) -> bool { which("winget") }
+    fn install(&self, pkg: &str) -> Result<()> { run("winget", &["install", "--silent", pkg]) }
+    fn uninstall(&self, pkg: &str) -> Result<()> { run("winget", &["uninstall", "--silent", pkg]) }
+    fn update(&self, pkg: &str) -> Result<()> { run("winget", &["upgrade", "--silent", pkg]) }
+    fn list_installed(&self) -> Result<Vec<String>> {
+        let out = Command::new("winget").args(["list"]).output()?;
+        Ok(String::from_utf8_lossy(&out.stdout).lines().skip(2).filter_map(|l| l.split_whitespace().next().map(String::from)).collect())
+    }
+}
+
+pub struct ChocoProvider;
+
+impl Provider for ChocoProvider {
+    fn name(&self) -> &str { "choco" }
+    fn available(&self) -> bool { which("choco") }
+    fn install(&self, pkg: &str) -> Result<()> { run("choco", &["install", "-y", pkg]) }
+    fn uninstall(&self, pkg: &str) -> Result<()> { run("choco", &["uninstall", "-y", pkg]) }
+    fn update(&self, pkg: &str) -> Result<()> { run("choco", &["upgrade", "-y", pkg]) }
+    fn list_installed(&self) -> Result<Vec<String>> {
+        let out = Command::new("choco").args(["list"]).output()?;
+        Ok(String::from_utf8_lossy(&out.stdout).lines().skip(1).filter_map(|l| l.split_whitespace().next().map(String::from)).collect())
+    }
+}
+
 pub fn detect_providers(priority: Option<&[String]>) -> Vec<Box<dyn Provider>> {
     let candidates: Vec<Box<dyn Provider>> = vec![
         Box::new(BrewProvider) as Box<dyn Provider>,
         Box::new(AptProvider) as Box<dyn Provider>,
+        Box::new(PacmanProvider) as Box<dyn Provider>,
+        Box::new(DnfProvider) as Box<dyn Provider>,
+        Box::new(SnapProvider) as Box<dyn Provider>,
+        Box::new(FlatpakProvider) as Box<dyn Provider>,
         Box::new(CargoProvider) as Box<dyn Provider>,
         Box::new(PipProvider) as Box<dyn Provider>,
         Box::new(NpmProvider) as Box<dyn Provider>,
         Box::new(GoProvider) as Box<dyn Provider>,
+        Box::new(WingetProvider) as Box<dyn Provider>,
+        Box::new(ChocoProvider) as Box<dyn Provider>,
     ];
     let mut available: Vec<Box<dyn Provider>> = candidates.into_iter().filter(|p| p.available()).collect();
     if let Some(order) = priority {
