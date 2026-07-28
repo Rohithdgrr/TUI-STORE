@@ -1,216 +1,138 @@
 # Features
 
-Every feature in TUI Store is measured against three criteria: **fast, simple, efficient**. If a feature can't be all three, it doesn't ship.
+## Implemented
 
-## Search & Discovery
+### Search & Discovery
 
-### Fuzzy Search
-Real-time filtering as you type. Matches against app name, summary, description, and keywords. No pagination — results update instantly.
+**Fuzzy Search** — Real-time filtering as you type via SQLite FTS5. Matches against app name, summary, description, keywords. Press `/` to focus, `Esc` to clear.
 
-- **Key binding:** `/` to focus search, `Esc` to clear
-- **Performance:** < 100ms per query on a catalog of 10,000+ apps
-- **Implementation:** SQLite FTS5 locally, PostgreSQL `tsvector` on server
+**Category Filter** — Press `c` to toggle. Shows per-category counts from current results. Categories: Cloud Tools, DevOps, Editors, File Management, Media, Networking, Productivity, Security, System Monitoring, Text Processing, Utilities, Version Control.
 
-### Category Browser
-Press `C` to toggle category filter. Categories: Cloud Tools, DevOps, Editors, File Management, Media, Networking, Productivity, Security, System Monitoring, Text Processing, Utilities, Version Control.
+**Recent Searches** — Last 20 searches saved (deduplicated, capped at 10 in quick-list).
 
-Selected category narrows search results. Press `C` again to clear.
+### App Detail
 
-### Trending & Featured
-The home screen shows:
-- **Trending** — apps with the most installs in the last 7 days
-- **Featured** — editor-curated picks (badged with ⭐)
-- **Recent** — newly added or updated apps
+Rich detail view with: name, version, rating, review count, license, author, repository, categories, tags, platforms, description, and fetched README. Press `Enter` on any search result.
 
-No infinite scroll. One screen, everything visible.
+### Install / Update / Uninstall
 
-## App Pages
+- `i` — installs with auto-detected provider
+- `x` — uninstalls
+- `u` — batch update all installed packages
+- Async with live output stream, timeout (300s), automatic retry (3 attempts with backoff)
 
-Each app has a dedicated detail view. Press `Enter` on any search result.
+### Provider Support (12)
 
-```
-╭─ fd ─────────────────────────────────────────────────╮
-│ Fast file finder                    ★★★★☆  4.8 (45)  │
-│ ───────────────────────────────────────────────────── │
-│ A simple, fast, and user-friendly alternative to      │
-│ 'find'. Written in Rust.                              │
-│                                                       │
-│ Author: sharkdp     License: MIT/Apache 2.0           │
-│ Repo: github.com/sharkdp/fd                          │
-│                                                       │
-│ [i] Install  [u] Update  [x] Uninstall  [r] Reviews  │
-│                                                       │
-│ Installed: ✓ v9.0.0  |  Platform: linux/macos/windows │
-╰──────────────────────────────────────────────────────╯
-```
+| Provider | Status |
+|----------|--------|
+| Homebrew | ✅ |
+| APT | ✅ |
+| Pacman | ✅ |
+| DNF | ✅ |
+| Snap | ✅ |
+| Flatpak | ✅ |
+| Cargo | ✅ |
+| pip | ✅ |
+| npm | ✅ |
+| Go | ✅ |
+| Winget | ✅ |
+| Chocolatey | ✅ |
 
-Shows: name, summary, rating, description, author, license, repo, install status, and action keys.
+Auto-detected at startup via `which`. Provider priority configurable via `provider_order` in config (environment overrides supported).
 
-No scrolling required — everything fits in the viewport.
+### Favorites
 
-## Install / Update / Uninstall
+`f` toggles favorite on any app (search, detail, installed views). `F` opens favorites view with navigation and unfavorite support. Persisted in SQLite.
 
-All operations are exactly **one keypress** from the app page.
+### Install History
 
-| Key | Action |
-|-----|--------|
-| `i` | Install. Auto-detects best package manager for your OS. |
-| `u` | Update to latest version. |
-| `x` | Uninstall. |
+`h` opens history view. Shows app name, action (install/uninstall), success/failure, timestamp. Last 100 actions retained.
 
-- **Auto-detect:** Probes available managers at startup (`brew`, `apt`, `pacman`, `cargo`, etc.) and picks the first match
-- **Sudo handling:** Opens a password prompt inline in the TUI (no terminal switching)
-- **Progress:** Shows real-time output from the package manager in a split pane
-- **Status tracking:** Marks app as installed with version number after success
+### Version Rollback
+
+Every install records the app version in SQLite. Press `v` in detail view to see version history (version + date). Re-installing records a new entry.
+
+### Security Scanner
+
+Built-in advisory list checks app names against 10 known vulnerabilities (lodash, openssl, log4j, curl, axios, etc.). ⚠ badge in search results. Red banner with severity and affected versions in detail view. Framework extensible to OSV.dev / GHSA API.
+
+### Terminal Screenshots
+
+`S` in detail view renders the first screenshot. Tries `chafa` → `kitty icat` → prints URL. Apps with `screenshots` in their metadata trigger the keybinding hint.
 
 ### Batch Update
 
-Press `U` from the home screen to update all installed apps:
+`u` from search screen updates all installed packages across all available providers. Shows per-app status.
 
-```
-═══ Updating all installed apps ═══
-✓ fzf: 0.27.0 → 0.28.0 (brew)
-✓ ripgrep: 13.0.0 → 14.0.0 (cargo)
-✗ bat: failed (brew update failed, retry?)
-─── 2 succeeded, 1 failed ───
-```
+### Configuration
 
-## Ratings & Reviews
+Config file at standard location with:
+- `provider_order` — preferred provider sequence
+- Environment variable overrides for all fields
 
-The first CLI store to add social proof.
+### CLI Mode
 
-### Rating
-From the app page, press `r` to open reviews. Press `1`–`5` to rate.
-
-### Reviews
-- Write a review (plain text, max 500 chars)
-- Edit your review (press `e`)
-- Flag inappropriate reviews (press `!`)
-- Reviews appear sorted: highest-rated first
-
-### Moderation
-
-Admins and trusted reviewers can:
-- Hide reviews (they remain in DB, hidden from UI)
-- Ban users who repeatedly violate guidelines
-
-## Developer Publishing
-
-### Login
+All TUI actions available as CLI subcommands:
 
 ```bash
-tuistore login          # OAuth via GitHub
-tuistore login --token  # or use an API token
+tui-store search <query>          # search
+tui-store install <name>          # install by id
+tui-store uninstall <name>        # uninstall
+tui-store update <name>|--all     # update
+tui-store list-installed          # list installed
+tui-store publish <path>          # publish manifest
+tui-store init <name>             # scaffold manifest
+tui-store sync                    # sync cache
+tui-store help                    # keybinding reference
 ```
 
-### Init
+### Developer Publishing
 
-```bash
-tuistore init mytool    # generates app.toml template
-```
+- `tui-store init` scaffolds a manifest template
+- `tui-store publish` validates and submits (TOML syntax, required fields, SPDX license, path safety checks)
+- Manifest supports 12 providers with per-command customization
+- SECURITY.md details the trust model
 
-### Publish
+## Keybindings
 
-```bash
-tuistore publish app.toml   # submits + validates
-```
+| Key | Mode | Action |
+|-----|------|--------|
+| `/` | Search | Focus search input |
+| `Esc` / `q` | Any | Back / Quit |
+| `?` | Any | Toggle help |
+| `Enter` | Search / Favorites | Open detail |
+| `↑` / `k` | List views | Move up |
+| `↓` / `j` | List views | Move down |
+| `PgUp` / `PgDn` | Detail | Scroll faster |
+| `g` / `Home` | Search | Top of list |
+| `G` / `End` | Search | Bottom of list |
+| `i` | Search / Detail | Install |
+| `x` | Detail / Installed | Uninstall |
+| `u` | Search | Update all |
+| `f` | Search / Detail / Installed | Toggle favorite |
+| `F` | Search | Favorites view |
+| `h` | Search | Install history |
+| `v` | Detail | Version history |
+| `S` | Detail | Show screenshot |
+| `c` | Search | Category filter |
+| `s` | Search | Installed list |
+| `y` | Confirm | Confirm action |
+| `n` | Confirm | Cancel |
+| `Tab` | Category picker | Close |
 
-Validates: TOML syntax, required fields, SPDX license, reachable homepage, no name conflicts.
+## Planned
 
-New developers' apps go into a **pending review** queue. After 3 approved apps, publishing is auto-approved.
+- **Ratings & Reviews** — 1–5 star ratings and text reviews
+- **Backend API** — REST API with PostgreSQL for sharing catalogs
+- **User Accounts** — GitHub OAuth login
+- **Verification Badges** — ✅ badges for trusted developers
+- **Analytics** — Download counts, page views, developer dashboards
+- **More providers** — Additional package managers as requested
 
-### Update
+## Security
 
-```bash
-tuistore publish app.toml   # same command, detects version change
-```
-
-### Verification Badge
-
-Apps from trusted developers show a ✅ badge. Requirements:
-- GPG-signed manifest
-- Active GitHub account linked
-- At least 3 published apps with no moderation flags
-
-## Offline Cache
-
-```bash
-tuistore sync   # fetch latest catalog
-```
-
-- Compressed SQLite dump from CDN (~2MB for 10,000 apps)
-- Full search and browsing work offline
-- Auto-syncs every 24 hours (configurable)
-- Install/update still require network (delegated to package managers)
-
-## Provider Adapters
-
-| Provider | Status | Detection |
-|----------|--------|-----------|
-| Homebrew | ✅ | `which brew` |
-| APT | ✅ | `which apt-get` |
-| Pacman | ✅ | `which pacman` |
-| Cargo | ✅ | `which cargo` |
-| pip | ✅ | `which pip3` |
-| npm | ✅ | `which npm` |
-| Go | ✅ | `which go` |
-| Snap | ◐ Planned | — |
-| Flatpak | ◐ Planned | — |
-| Chocolatey | ◐ Planned | — |
-| Scoop | ◐ Planned | — |
-
-Each adapter is a single file implementing the `Provider` trait. Probing is done once at startup and cached.
-
-## Cross-Platform
-
-| Platform | Support |
-|----------|---------|
-| Linux (x86_64, aarch64) | ✅ Full |
-| macOS (Intel, Apple Silicon) | ✅ Full |
-| Windows (WSL) | ✅ |
-| Windows (native, MSVC) | ◐ Planned |
-| Termux (Android) | ◐ Planned |
-
-## CLI Mode
-
-Every TUI action has a CLI equivalent:
-
-```bash
-tuistore search fzf              # JSON or table output
-tuistore install ripgrep         # install and exit
-tuistore update --all            # batch update
-tuistore uninstall bat           # remove
-tuistore list installed          # show installed
-tuistore list trending           # show trending
-tuistore sync                    # refresh cache
-tuistore info fd                 # show app detail
-```
-
-CLI mode is ideal for scripting and automation. The TUI is just a view layer over the same engine.
-
-## Performance Budget
-
-| Metric | Target | Measured |
-|--------|--------|----------|
-| Startup to interactive | < 50ms | — |
-| Search response | < 100ms | — |
-| App page load (cached) | < 20ms | — |
-| Full catalog sync | < 5s (10Mbps) | — |
-| Binary size | < 5MB | — |
-| Memory (idle) | < 20MB | — |
-| Memory (browsing) | < 50MB | — |
-| TUI render rate | 60fps | — |
-
-These are hard targets. Regressions are bugs.
-
-## What's Explicitly NOT Included
-
-Features deliberately excluded to keep the project fast and simple:
-
-- **Account profiles / avatars** — login is functional, no social network features
-- **Notifications** — no push, no email, no in-app alerts
-- **Plugin system** — not until there are 3+ clear use cases
-- **Themes / skins** — one dark theme, one light theme, no more
-- **Web UI** — TUI only, the web is someone else's project
-- **Mobile app** — not the target
-- **Desktop notifications** — terminal is the notification
+- `validate_cmd` — rejects dangerous characters (`;`, `|`, `$`, backticks, etc.) and long commands
+- `validate_path` — rejects `..` traversal and `~` expansion
+- Retry with exponential backoff (3 attempts)
+- Configurable timeout (default 300s)
+- Built-in advisory list for known vulnerable packages

@@ -1,157 +1,157 @@
 # TUI Store
 
-**A keyboard-first marketplace for CLI/TUI apps — discover, rate, install, and update terminal tools from one place.**
+**A keyboard-first TUI marketplace for CLI/TUI tools — discover, rate, install, and update terminal software from one place.**
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.70%2B-blue)](https://www.rust-lang.org)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen)](CONTRIBUTING.md)
 
----
+## Quick Start
 
-## Why
-
-Terminal-based utilities are flourishing, but discoverability and installation remain fragmented. Developers rely on GitHub, "awesome" lists, and package managers (apt/brew/pip) to find new tools. There's no unified place to browse, rate, compare, and install CLI/TUI apps across ecosystems.
-
-TUI Store bridges that gap — a cross-platform, keyboard-driven marketplace that works like an app store, but for your terminal.
-
-## Vision
-
-A Rust-powered TUI + CLI that unifies discovery and installation of CLI/TUI tools across all package managers. Users search by name, category, or tags; browse curated lists; view rich app pages with descriptions, screenshots, ratings, and reviews; and install or update software with a single keystroke — regardless of the underlying packaging system. Developers get accounts, a CLI publish workflow, verification badges, and download analytics.
+```bash
+git clone https://github.com/Rohithdgrr/TUI-STORE
+cd TUI-STORE
+cargo build --release
+./target/release/tui-store
+```
 
 ## Features
 
 | Feature | Description |
 |---------|-------------|
-| **Fuzzy Search** | Full-text search across names, descriptions, tags — filtered by category, language, or provider |
-| **Rich App Pages** | Description, homepage, author, license, screenshots/GIFs, version history, dependencies |
-| **One-Key Install** | Auto-detects OS & package manager — runs the correct install command |
-| **Multi-Provider** | Homebrew, APT, Pacman/AUR, Cargo, pip, npm, `go install`, Snap, Flatpak |
-| **Ratings & Reviews** | 1–5 star ratings and text reviews — social proof for CLI tools |
-| **Verification Badges** | "Verified" and "Official" badges for trusted developers |
-| **Developer CLI** | `tui-store publish` with manifest files, CI/CD integration |
-| **Offline Cache** | Local metadata index via SQLite for offline browsing |
-| **Bulk Update** | Update all installed tools across managers in one command |
-| **Analytics** | Download counts, page views, developer dashboards |
+| **Fuzzy Search** | Full-text search via SQLite FTS5 — matches name, summary, description, keywords |
+| **Category Filter** | Press `c` to filter by category with per-category counts |
+| **Rich App Pages** | Description, author, license, version, rating, screenshots, README |
+| **One-Key Install** | Auto-detects the best available package manager for your OS |
+| **Multi-Provider** | 12 providers: Homebrew, APT, Pacman, DNF, Snap, Flatpak, Cargo, pip, npm, Go, Winget, Chocolatey |
+| **Favorites** | `f` toggles favorite; `F` opens favorites view |
+| **Install History** | `h` shows install/uninstall timeline |
+| **Version Rollback** | Records every install version; `v` shows history |
+| **Security Scanner** | Built-in advisory check — ⚠ badges for vulnerable packages |
+| **Terminal Screenshots** | `S` renders images via chafa/kitty/URL fallback |
+| **Favorites & History** | SQLite-persisted favorites and install history with 100-entry retention |
+| **Batch Update** | `u` updates all installed packages across managers |
+| **Async Install** | Non-blocking install with live output stream |
+| **Recent Searches** | Last 20 searches saved, deduplicated |
+| **Config Priority** | `provider_order` in config to prefer certain package managers |
+| **Offline Cache** | Local SQLite catalog — works without network |
+| **Developer CLI** | `tui-store publish` with manifest validation |
+| **Security** | `validate_cmd` + `validate_path` guards; retry with backoff; configurable timeouts |
 
-## Quick Start
+## Keybindings
 
-```bash
-# Install via cargo (once available)
-cargo install tui-store
+| Key | Context | Action |
+|-----|---------|--------|
+| `/` | Search | Focus search input |
+| `Esc` / `q` | Any | Back / Quit |
+| `Enter` | Search | Open app detail |
+| `i` | Search / Detail | Install |
+| `x` | Detail / Installed | Uninstall |
+| `f` | Search / Detail / Installed | Toggle favorite |
+| `F` | Search | Open favorites view |
+| `h` | Search | Open install history |
+| `v` | Detail | Show version history |
+| `S` | Detail | Show screenshot |
+| `c` | Search | Toggle category filter |
+| `s` | Search | Show installed list |
+| `u` | Search | Update all installed |
+| `?` | Any | Toggle help |
 
-# Launch the TUI
-tui-store
+## Provider Support
 
-# Or use CLI directly
-tui-store search fzf
-tui-store install ripgrep
-tui-store update --all
+All 12 providers are implemented and detected at runtime:
+
+| Provider | Detection |
+|----------|-----------|
+| Homebrew | `which brew` |
+| APT | `which apt-get` |
+| Pacman | `which pacman` |
+| DNF | `which dnf` |
+| Snap | `which snap` |
+| Flatpak | `which flatpak` |
+| Cargo | `which cargo` |
+| pip | `which pip3` / `which pip` |
+| npm | `which npm` |
+| Go | `which go` |
+| Winget | `which winget` |
+| Chocolatey | `which choco` |
+
+Provider probing runs once at startup. The first available provider matching the app's install commands is used.
+
+## Architecture
+
+```
+┌────────────────────────────────────┐
+│          TUI Store                 │
+│                                    │
+│  ┌────────┐  ┌────────┐           │
+│  │ Search  │  │  Detail │           │
+│  │ Screen  │  │  Page   │           │
+│  └────┬───┘  └───┬────┘           │
+│       │           │                │
+│  ┌────┴───────────┴────┐          │
+│  │     Event Loop       │          │
+│  │ crossterm + ratatui │          │
+│  └──────────┬──────────┘          │
+│             │                      │
+│  ┌──────────▼──────────┐          │
+│  │  Local SQLite Cache  │          │
+│  │  (apps, favorites,   │          │
+│  │   history, versions, │          │
+│  │   recent searches)   │          │
+│  └──────────┬──────────┘          │
+│             │                      │
+│  ┌──────────▼──────────┐          │
+│  │   Provider Shims     │          │
+│  │ brew/apt/pacman/…   │          │
+│  └─────────────────────┘          │
+└────────────────────────────────────┘
 ```
 
-### Building from source
+No remote backend yet — the current version is a standalone TUI client with local data caching.
+
+## CLI Mode
+
+Every TUI action has a CLI equivalent:
 
 ```bash
-git clone https://github.com/your-org/tui-store
-cd tui-store
+tui-store search <query>        # search the catalog
+tui-store install <name>        # install by app id
+tui-store uninstall <name>      # uninstall
+tui-store update <name>         # update single app
+tui-store update --all          # update all installed
+tui-store list-installed        # show installed apps
+tui-store publish <path>        # publish a manifest
+tui-store init <name>           # scaffold a manifest
+tui-store sync                  # sync catalog data
+tui-store help                  # keybinding reference
+```
+
+## Building
+
+```bash
 cargo build --release
-./target/release/tui-store
+cargo test                       # 33+ tests
+cargo clippy --all-targets -- -D warnings
 ```
 
-## Screenshots
-
-*(Coming soon — TUI mockups in `assets/`)*
-
-## Ecosystem / Provider Support
-
-| Provider  | Status |
-|-----------|--------|
-| Homebrew  | ✅ Done |
-| APT       | ✅ Done |
-| Pacman/AUR| ✅ Done |
-| Cargo     | ✅ Done |
-| pip/PyPI  | 🔄 In Progress |
-| npm       | 📋 Planned |
-| Go install| 📋 Planned |
-| Snap      | 📋 Planned |
-| Flatpak   | 📋 Planned |
-
-## Architecture (at a glance)
+## Project Structure
 
 ```
-┌─────────────┐     REST/GraphQL     ┌──────────────────┐
-│  TUI Client  │ ◄─────────────────► │   Backend API    │
-│  (Rust TUI)  │                     │   (Rust/Axum)    │
-│              │                     │                  │
-│  ┌─────────┐ │                     │  ┌────────────┐  │
-│  │ Install │ │                     │  │ PostgreSQL │  │
-│  │  Shims  │ │                     │  │ + Search   │  │
-│  └────┬────┘ │                     │  └────────────┘  │
-│       │      │                     └──────────────────┘
-│  ┌────▼────┐ │                            │
-│  │  Local  │ │                     ┌──────▼──────┐
-│  │  Cache  │ │                     │  CDN / S3   │
-│  └─────────┘ │                     │ (assets)    │
-└──────┬───────┘                     └─────────────┘
-       │
-       ▼
-brew / apt / pacman / cargo / pip / npm / go
+src/
+  main.rs          — TUI event loop + rendering
+  cache.rs         — SQLite cache (apps, favorites, history, versions)
+  config.rs        — Config loading with environment overrides
+  data.rs          — Seed data for demo/testing
+  manifest.rs      — Manifest parsing and validation
+  models.rs        — Shared types + security advisories
+  providers.rs     — 12 provider adapters + detection
 ```
-
-See [ARCHITECTURE.md](ARCHITECTURE.md) for the full technical design.
-
-## For Developers
-
-Publishing an app is a CLI workflow:
-
-```bash
-tui-store login              # Authenticate with GitHub OAuth
-tui-store init myapp         # Generate manifest template (TOML)
-# Edit myapp.toml with metadata and install commands
-tui-store publish myapp.toml # Submit to the catalog
-```
-
-Your app gets a detail page with ratings, reviews, install analytics, and (optionally) a verified badge. Integrate publishing into your CI/CD:
-
-```yaml
-# .github/workflows/publish.yml
-on:
-  release:
-    types: [published]
-jobs:
-  publish:
-    runs-on: ubuntu-latest
-    steps:
-      - run: tui-store publish app.toml
-        env:
-          TUI_STORE_TOKEN: ${{ secrets.TUI_STORE_TOKEN }}
-```
-
-See [MANIFEST_SPEC.md](MANIFEST_SPEC.md) for the full manifest format.
-
-## Roadmap
-
-| Phase | Timeline | Highlights |
-|-------|----------|------------|
-| **0 — Research & MVP** | Months 1–3 | Requirements, team, basic TUI shell, 2–3 package systems |
-| **1 — Core Features** | Months 4–9 | Search across ecosystems, install/update/uninstall, backend API |
-| **2 — Community** | Months 10–12 | User accounts, developer publish, reviews, badges |
-| **3 — Polish & Scale** | Months 13–15 | Screenshots, offline cache, remaining managers, analytics |
-| **4 — Launch** | Months 16–17 | v1.0 release, marketing, documentation |
-
-See [ROADMAP.md](ROADMAP.md) for details.
 
 ## Contributing
 
-We welcome contributions! See [CONTRIBUTING.md](CONTRIBUTING.md) to get started.
+See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 
 MIT — see [LICENSE](LICENSE).
-
-## Related Projects
-
-- [tuistore](https://github.com/gheat/tuistore) — Python TUI, one-key install for ~800 apps
-- [Termux App Store](https://github.com/termux/termux-app) — Android TUI package manager
-- [Plaza](https://github.com/plaza-app/plaza) — Cross-distro TUI package manager
-- [TRX](https://github.com/trx-rs/trx) — Rust TUI search across brew/pacman/apt
-- [fex](https://github.com/fex-tui/fex) — Multi-provider TUI frontend

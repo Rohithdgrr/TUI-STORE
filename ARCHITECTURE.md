@@ -3,78 +3,73 @@
 ## Design Goals
 
 - **Instant startup** — sub-50ms to interactive
-- **Small binary** — target < 5MB compressed
-- **Low memory** — cache on disk, not in RAM
+- **Small binary** — minimal dependencies
+- **Low memory** — cache on disk (SQLite), not in RAM
 - **Zero unnecessary dependencies** — every crate must justify its weight
 
-## Client (Rust TUI)
+## Current Architecture
+
+Standalone TUI client with local SQLite cache and provider shims. No remote backend.
 
 ```
-┌──────────────────────────────────────┐
-│          TUI Store Client            │
-│                                      │
-│  ┌────────┐  ┌────────┐  ┌────────┐ │
-│  │ Search  │  │ App    │  │Install │ │
-│  │ Screen  │  │ Page   │  │ Queue  │ │
-│  └────┬───┘  └───┬────┘  └───┬────┘ │
-│       │           │           │       │
-│  ┌────┴───────────┴───────────┴────┐ │
-│  │         Event Loop              │ │
-│  │  (crossterm input, ratatui      │ │
-│  │   render at 60fps)              │ │
-│  └───────────────┬─────────────────┘ │
-│                  │                    │
-│  ┌───────────────┴─────────────────┐ │
-│  │         Local Cache (SQLite)    │ │
-│  │  - Compressed index from CDN   │ │
-│  │  - Offline browsing            │ │
-│  └───────────────┬─────────────────┘ │
-│                  │                    │
-│  ┌───────────────┴─────────────────┐ │
-│  │      Installer Shim            │ │
-│  │  Spawns: brew/apt/pacman/cargo │ │
-│  │  Handles sudo prompts in-pane  │ │
-│  └────────────────────────────────┘ │
-└──────────────────┬───────────────────┘
-                   │ HTTP (JSON)
-┌──────────────────▼───────────────────┐
-│            Backend                    │
-│                                      │
-│  ┌────────┐  ┌────────┐  ┌────────┐ │
-│  │  API   │  │  Auth  │  │Search  │ │
-│  │ Layer  │  │Service │  │(FTS5)  │ │
-│  └────┬───┘  └───┬────┘  └───┬────┘ │
-│       │           │           │       │
-│  ┌────┴───────────┴───────────┴────┐ │
-│  │        PostgreSQL               │ │
-│  │  (apps, users, reviews)         │ │
-│  └────────────────────────────────┘ │
-│                                      │
-│  ┌────────────────────────────────┐  │
-│  │      CDN (compressed dumps,    │  │
-│  │       screenshots, metadata)   │  │
-│  └────────────────────────────────┘  │
-└──────────────────────────────────────┘
+┌──────────────────────────────────────────┐
+│              Event Loop                   │
+│  crossterm input → ratatui render 60fps  │
+│                                           │
+│  ┌──────────┐  ┌──────────┐  ┌────────┐  │
+│  │  Search   │  │  Detail  │  │ Help / │  │
+│  │  Screen   │  │  Page    │  │ Favorites│  │
+│  └─────┬────┘  └────┬─────┘  │ History│  │
+│        │             │        └───┬────┘  │
+│  ┌─────┴─────────────┴────────────┴──┐    │
+│  │          TuiState                  │    │
+│  │  (results, installed, favorites,  │    │
+│  │   history, detail, cache handle)  │    │
+│  └─────────────┬────────────────────┘    │
+│                │                          │
+│  ┌─────────────▼────────────────────┐    │
+│  │         Cache (SQLite)            │    │
+│  │  ┌─────────┐ ┌───────────────┐  │    │
+│  │  │  apps   │ │ install_history│  │    │
+│  │  │  apps_fts│ │ favorites    │  │    │
+│  │  │  versions│ │ recent_      │  │    │
+│  │  │         │ │  searches    │  │    │
+│  │  └─────────┘ └───────────────┘  │    │
+│  └─────────────┬────────────────────┘    │
+│                │                          │
+│  ┌─────────────▼────────────────────┐    │
+│  │       Provider Shims              │    │
+│  │  brew │ apt │ pacman │ dnf │ …   │    │
+│  │  Spawns subprocess, pipes output │    │
+│  │  Timeout + retry for reliability │    │
+│  └──────────────────────────────────┘    │
+└──────────────────────────────────────────┘
 ```
 
-### Rendering Pipeline
+## Key Components
 
-Threading: render thread + input thread. No lock contention. Event loop polls input at 60fps, re-renders only on change.
+### `main.rs` — Event Loop + Rendering
 
-### TUI Toolkit
+- **Input**: crossterm event polling (non-blocking)
+- **Render**: ratatui Frame, ~60fps, incremental re-render on state change only
+- **State**: `TuiState` struct holds all UI state (search results, selected indices, modes, etc.)
+- **Modes**: `Search`, `Detail`, `Confirm`, `Progress`, `Installed`, `Favorites`, `History`, `Help`
 
-- **ratatui** (tui-rs fork) — lightweight, no GPU, no canvas
-- **crossterm** — cross-platform terminal control, no ncurses dependency
-- **syntect** — syntax highlighting for code snippets in app pages
+### `cache.rs` — SQLite Local Cache
 
-### Provider Adapters
+Tables:
+- `apps` — full app catalog with all metadata (FTS5 indexed via `apps_fts`)
+- `versions` — install version history (20 per app, auto-pruned)
+- `favorites` — favorited app ids
+- `install_history` — install/uninstall actions (100-entry retention)
+- `recent_searches` — search queries (20-entry retention)
 
-Each package manager is a trait implementation. Available adapters are probed at runtime (`which brew`). No static linking to package managers.
+### `providers.rs` — Provider Adapters
 
 ```rust
-trait Provider {
+pub trait Provider {
     fn name(&self) -> &str;
-    fn search(&self, q: &str) -> Result<Vec<Package>>;
+    fn available(&self) -> bool;          // which <name>
     fn install(&self, pkg: &str) -> Result<()>;
     fn uninstall(&self, pkg: &str) -> Result<()>;
     fn update(&self, pkg: &str) -> Result<()>;
@@ -82,57 +77,54 @@ trait Provider {
 }
 ```
 
-### Performance Budget
+12 implementations, probed at startup, sorted by configurable priority.
 
-| Operation | Target |
-|-----------|--------|
-| Startup to interactive | < 50ms |
-| Search query | < 100ms |
-| App page load (cached) | < 20ms |
-| Index sync (full) | < 5s over 10Mbps |
-| Binary size | < 5MB compressed |
-| Memory (idle) | < 20MB |
-| Memory (browsing) | < 50MB |
+### `models.rs` — Shared Types
 
-### CLI vs TUI
+- `App` — full app data model (id, name, summary, description, version, screenshots, rating, install_commands, etc.)
+- `SecurityAdvisory` — advisory struct for built-in vulnerability scanner
+- `known_advisories()` — returns list of 10 known vulnerabilities
 
-Same binary. `tui-store` with no args launches TUI. Subcommands (`search`, `install`, `update`, `publish`) run in CLI mode. No separate code paths — the TUI is a view layer over the same command engine.
+### `config.rs` — Configuration
 
-## Backend API
+TOML config file at standard location. `provider_order` field controls provider priority. Environment variables override file values.
 
-```
-GET    /api/v1/apps              — search/list
-GET    /api/v1/apps/:id          — detail
-POST   /api/v1/apps              — publish (auth)
-PUT    /api/v1/apps/:id          — update (auth)
-DELETE /api/v1/apps/:id          — remove (admin)
-GET    /api/v1/apps/:id/reviews  — reviews
-POST   /api/v1/apps/:id/reviews  — submit review (auth)
-GET    /api/v1/categories        — categories
-```
+### `manifest.rs` — Manifest Parser
 
-Search uses PostgreSQL `tsvector` on the server, SQLite FTS5 in the client cache. No separate search engine dependency.
+Validates TOML manifests for publishing. Checks: required fields, SPDX license, path safety, command safety.
 
-## Data Model
+## Provider Detection
 
-```
-USER (id, username, email, role)
-  │
-  │ publishes
-  ▼
-APP (id, name, slug, summary, description, homepage, license,
-     icon_url, verified, featured, created_at)
-  │
-  ├── CATEGORY (many-to-many via app_categories)
-  ├── VERSION (version, changelog, checksum)
-  ├── REVIEW (user_id, rating 1-5, body, moderated)
-  ├── INSTALL (user_id, version, platform)
-  └── PROVIDER (name, install_command, package_name)
-```
+At startup, `detect_providers()` runs `which <name>` for all 12 providers. Returns sorted list based on:
+1. `provider_order` config (if set, providers listed first get priority)
+2. Availability (must be installed on the system)
+
+When installing, the first available provider matching the app's `install_commands` is used.
 
 ## Security
 
-- Trust delegated to native package managers (GPG, checksums, official repos)
-- Manifest signing via GPG for verified badges
-- No sandbox — assumes open-source trust model
-- Automated CI validation on publish (manifest format, reachable URLs, license compliance)
+- `validate_cmd()` — rejects dangerous shell characters (`;`, `|`, `` ` ``, `$`, `\`, `!`, `\n`)
+- `validate_path()` — rejects `..` traversal and `~` expansion
+- Timeout (300s default) on all provider operations
+- Retry with exponential backoff (3 attempts)
+- Built-in advisory list checked against app names on search and detail
+
+## Offline Operation
+
+Full catalog search and browsing works offline. Only install/update/uninstall require network (delegated to the native package manager).
+
+## Database Schema
+
+```sql
+apps (id, name, summary, description, homepage, author, license,
+      categories, keywords, platforms, rating, review_count,
+      verified, install_commands, icon_url, screenshots, version,
+      installed, installed_version)
+
+apps_fts (VIRTUAL TABLE — FTS5 on name, summary, description, keywords)
+
+favorites (app_id, created_at)
+versions (id, app_id, version, installed_at)
+install_history (id, app_id, app_name, action, success, details, created_at)
+recent_searches (id, query, searched_at)
+```

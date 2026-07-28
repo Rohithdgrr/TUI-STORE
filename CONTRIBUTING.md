@@ -1,53 +1,25 @@
 # Contributing
 
-We welcome contributions from everyone. This document outlines the development workflow and standards.
-
 ## Getting Started
 
-1. Fork the repository and clone it locally.
+1. Fork and clone the repo.
 2. Install Rust 1.70+ via [rustup](https://rustup.rs).
-3. Build the project: `cargo build`
+3. Build: `cargo build`
 4. Run tests: `cargo test`
-
-## Development Setup
-
-```bash
-# Clone your fork
-git clone https://github.com/your-username/tui-store.git
-cd tui-store
-
-# Build
-cargo build
-
-# Run the TUI
-cargo run
-
-# Run all tests
-cargo test
-
-# Lint
-cargo clippy --all-targets --all-features -- -D warnings
-
-# Format
-cargo fmt --all --check
-```
+5. Lint: `cargo clippy --all-targets -- -D warnings`
+6. Format: `cargo fmt --all --check`
 
 ## Project Structure
 
 ```
 src/
-  client/      — TUI and CLI frontend
-    ui/        — ratatui screens (search, detail, install queue)
-    cli/       — clap command definitions
-    cache/     — SQLite local cache
-    install/   — provider adapter implementations
-  backend/     — API server (Rust/Axum)
-    api/       — REST endpoints
-    db/        — PostgreSQL models and migrations
-    auth/      — GitHub OAuth
-    search/    — Full-text search
-    analytics/ — Usage tracking
-  common/      — Shared types (App, Version, User, etc.)
+  main.rs       — TUI event loop, rendering, CLI dispatch
+  cache.rs      — SQLite cache (apps, favorites, history, versions, searches)
+  config.rs     — Config loading (TOML + env overrides)
+  data.rs       — Seed/app data
+  manifest.rs   — Manifest parsing and validation
+  models.rs     — Shared types (App, SecurityAdvisory) + advisory list
+  providers.rs  — Provider trait + 12 adapter implementations
 ```
 
 ## Coding Standards
@@ -55,32 +27,47 @@ src/
 - Format with `cargo fmt` before committing.
 - Run `cargo clippy` — no warnings allowed.
 - Follow existing patterns. Avoid unnecessary abstractions.
-- Use `anyhow` for error handling in binaries, `thiserror` in libraries.
+- Use `anyhow` for error handling.
 - Prefer standard library over adding dependencies.
-- Tests should accompany non-trivial logic (use `assert`-based self-checks; no test framework required for simple cases).
+- Tests accompany non-trivial logic. Use `assert`-based checks in `#[cfg(test)]` modules.
 
 ## Pull Request Process
 
 1. Create a feature branch from `main`.
-2. Make your changes. Keep diffs small — one feature per PR.
+2. Keep diffs small — one feature per PR.
 3. Ensure `cargo test`, `cargo clippy`, and `cargo fmt` pass.
-4. Open a PR with a clear description of the change and motivation.
-5. A maintainer will review. Address feedback if requested.
+4. Open a PR with a clear description and motivation.
 
 ## Adding a New Package Provider
 
-1. Create a module in `src/client/install/providers/` implementing the `Provider` trait.
-2. Detect availability at runtime (e.g., `which brew`).
-3. Implement `search`, `install`, `uninstall`, `update`, `list_installed`.
-4. Register the provider in the provider registry.
-5. Add tests using Docker images for CI.
+1. Add a struct implementing the `Provider` trait in `src/providers.rs`:
+
+```rust
+pub struct MyProvider;
+
+impl Provider for MyProvider {
+    fn name(&self) -> &str { "my-provider" }
+    fn available(&self) -> bool { which("my-cmd") }
+    fn install(&self, pkg: &str) -> Result<()> { run("my-cmd", &["install", pkg]) }
+    fn uninstall(&self, pkg: &str) -> Result<()> { run("my-cmd", &["uninstall", pkg]) }
+    fn update(&self, pkg: &str) -> Result<()> { run("my-cmd", &["update", pkg]) }
+    fn list_installed(&self) -> Result<Vec<String>> {
+        let out = Command::new("my-cmd").arg("list").output()?;
+        Ok(String::from_utf8_lossy(&out.stdout).lines().map(|s| s.to_string()).collect())
+    }
+}
+```
+
+2. Add to `detect_providers()` in the `candidates` vec.
+3. Add to `provider_order` default in `config.rs`.
+4. Add a test in the `#[cfg(test)] mod tests` block.
 
 ## Reporting Issues
 
 - Check existing issues before filing a duplicate.
 - Include your OS, package manager versions, and steps to reproduce.
-- For feature requests, describe the use case and why existing approaches don't cover it.
+- For feature requests, describe the use case.
 
 ## Code of Conduct
 
-This project follows a [Code of Conduct](CODE_OF_CONDUCT.md). Be respectful and constructive.
+See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Be respectful and constructive.
