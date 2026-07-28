@@ -1,0 +1,18 @@
+[package]
+name = "tui-store"
+version = "0.1.0"
+edition = "2021"
+description = "A keyboard-first marketplace for CLI/TUI apps"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+ratatui = "0.26"
+crossterm = "0.27"
+rusqlite = { version = "0.31", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+ureq = "2"
+anyhow = "1"
+dirs = "5"
+thiserror = "1"
