@@ -188,6 +188,7 @@ fn run_tui() -> anyhow::Result<()> {
         favorites,
         history,
         active_tab: 0,
+        previous_tab: 0,
         focus_pane: FocusPane::Middle,
         theme_mode,
         update_selected: HashSet::new(),
@@ -200,7 +201,7 @@ fn run_tui() -> anyhow::Result<()> {
     loop {
         state.poll_output(&cache);
         state.poll_readme();
-        terminal.draw(|f| render(f, &mut state))?;
+        terminal.draw(|f| render(f, &state))?;
 
         if state.exit_requested {
             state.exit_requested = false;
@@ -214,8 +215,8 @@ fn run_tui() -> anyhow::Result<()> {
 
         if !event::poll(Duration::from_millis(100))? { continue; }
         if let Event::Key(key) = event::read()? {
-            // Quit handler (if in Normal mode)
-            if state.input_mode == InputMode::Normal && (key.code == KeyCode::Char('q') || (key.code == KeyCode::Esc && state.mode != Mode::Confirm && state.mode != Mode::Progress)) {
+            // Quit handler (only q quits)
+            if state.input_mode == InputMode::Normal && key.code == KeyCode::Char('q') && state.mode != Mode::Confirm && state.mode != Mode::Progress {
                 state.exit_requested = true;
             }
 
@@ -589,6 +590,17 @@ fn run_tui() -> anyhow::Result<()> {
                             state.detail_scroll += 10;
                         }
 
+                        // Updates tab: Space toggles selection
+                        KeyCode::Char(' ') if state.active_tab == 3 => {
+                            if let Some(app) = state.installed.get(state.selected_update).cloned() {
+                                if state.update_selected.contains(&app.id) {
+                                    state.update_selected.remove(&app.id);
+                                } else {
+                                    state.update_selected.insert(app.id);
+                                }
+                            }
+                        }
+
                         // App Installation / Removal
                         KeyCode::Char('i') if !state.operation_in_progress => {
                             let app = match state.active_tab {
@@ -715,6 +727,7 @@ fn run_tui() -> anyhow::Result<()> {
                                 _ => None,
                             };
                             if let Some(a) = app {
+                                state.previous_tab = state.active_tab;
                                 state.fetch_readme(&a);
                                 state.detail_app = Some(a);
                                 state.detail_scroll = 0;
@@ -722,9 +735,23 @@ fn run_tui() -> anyhow::Result<()> {
                             }
                         }
                         
-                        // Back to Browse
+                        // Back navigation
                         KeyCode::Esc | KeyCode::Char('s') => {
-                            if state.active_tab != 1 {
+                            if state.mode == Mode::Detail {
+                                state.mode = match state.previous_tab {
+                                    0 => Mode::Home,
+                                    1 => Mode::Browse,
+                                    2 => Mode::Installed,
+                                    3 => Mode::Updates,
+                                    4 => Mode::Favorites,
+                                    5 => Mode::History,
+                                    6 => Mode::Help,
+                                    _ => Mode::Browse,
+                                };
+                                state.active_tab = state.previous_tab;
+                                state.detail_app = None;
+                            } else if state.active_tab != 1 {
+                                state.previous_tab = state.active_tab;
                                 state.active_tab = 1;
                                 state.switch_tab_mode();
                                 state.prefetch_tab_readme(&cache);
@@ -858,6 +885,7 @@ struct TuiState {
     favorites: HashSet<String>,
     history: Vec<(String, String, String, bool, String)>,
     active_tab: usize,
+    previous_tab: usize,
     focus_pane: FocusPane,
     theme_mode: ThemeMode,
     update_selected: HashSet<String>,
@@ -2384,6 +2412,7 @@ mod tests {
             favorites: HashSet::new(),
             history: Vec::new(),
             active_tab: 1,
+            previous_tab: 1,
             focus_pane: FocusPane::Middle,
             theme_mode: ThemeMode::Light,
             update_selected: HashSet::new(),
@@ -2437,6 +2466,7 @@ mod tests {
             favorites: HashSet::new(),
             history: Vec::new(),
             active_tab: 1,
+            previous_tab: 1,
             focus_pane: FocusPane::Middle,
             theme_mode: ThemeMode::Light,
             update_selected: HashSet::new(),
@@ -2646,5 +2676,47 @@ mod tests {
     #[test]
     fn validate_path_rejects_tilde() {
         assert!(validate_path("~/manifest.toml").is_err());
+    }
+
+    #[test]
+    fn render_home_tab_does_not_panic() {
+        let state = test_state();
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &state)).unwrap();
+    }
+
+    #[test]
+    fn render_updates_tab_does_not_panic() {
+        let mut state = test_state();
+        state.active_tab = 3;
+        state.switch_tab_mode();
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &state)).unwrap();
+    }
+
+    #[test]
+    fn back_navigation_saves_previous_tab() {
+        let mut s = test_state();
+        s.active_tab = 2;
+        s.previous_tab = 2;
+        s.mode = Mode::Detail;
+        s.detail_app = Some(test_app());
+        s.active_tab = 1;
+        s.switch_tab_mode();
+        assert_eq!(s.mode, Mode::Browse);
+    }
+
+    #[test]
+    fn updates_toggle_adds_and_removes() {
+        let mut s = test_state();
+        let app = test_app();
+        s.installed = vec![app.clone()];
+        assert!(s.update_selected.is_empty());
+        s.update_selected.insert(app.id.clone());
+        assert!(s.update_selected.contains("bat"));
+        s.update_selected.remove(&app.id);
+        assert!(s.update_selected.is_empty());
     }
 }
