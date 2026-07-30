@@ -7,10 +7,11 @@ mod providers;
 
 use cache::Cache;
 use clap::{Parser, Subcommand};
-use ratatui::layout::{Constraint, Direction, Layout};
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, List, ListItem, Paragraph, Wrap, Table, Row, Cell};
+use ratatui::widgets::block::BorderType;
 use ratatui::Frame;
 use std::collections::HashSet;
 use std::io;
@@ -37,7 +38,6 @@ enum Commands {
     ListInstalled,
     Publish { path: String },
     Init { name: String },
-    Help,
     Sync,
 }
 
@@ -103,41 +103,7 @@ fn run_cli(cmd: Commands) -> anyhow::Result<()> {
             }
             let f = format!("{}.toml", name); std::fs::write(&f, &manifest::generate_template(&name))?; println!("✓ Created {}", f);
         }
-        Commands::Help => {
-            println!("tui-store — keyboard-first CLI/TUI app marketplace");
-            println!("");
-            println!("KEYBINDINGS");
-            println!("  /          Focus search input");
-            println!("  g / Home   Jump to first result");
-            println!("  G / End    Jump to last result");
-            println!("  ↑/k       Scroll up");
-            println!("  ↓/j       Scroll down");
-            println!("  Enter     Open app detail");
-            println!("  i         Install app");
-            println!("  x         Uninstall app");
-            println!("  c         Filter by category");
-            println!("  f         Toggle favorite");
-            println!("  v         View version history");
-            println!("  S         Show screenshot (chafa/kitty)");
-            println!("  F         View favorites");
-            println!("  h         View install history");
-            println!("  h         View install history");
-            println!("  s         Show installed list");
-            println!("  u         Update all installed");
-            println!("  ?         Toggle help");
-            println!("  q / Esc   Quit");
-            println!("");
-            println!("COMMANDS");
-            println!("  tui-store tui              Launch TUI");
-            println!("  tui-store search <query>   Search apps");
-            println!("  tui-store install <name>   Install app");
-            println!("  tui-store uninstall <name> Uninstall app");
-            println!("  tui-store update <name>    Update app");
-            println!("  tui-store update --all     Update all installed");
-            println!("  tui-store list-installed   List installed");
-            println!("  tui-store init <name>      Create manifest");
-            println!("  tui-store publish <path>   Validate manifest");
-        }
+
         Commands::Sync => { cache.upsert_apps(&data::seed_apps())?; println!("✓ {} apps", cache.app_count()?); }
         Commands::Tui => {}
     }
@@ -159,23 +125,36 @@ fn run_tui() -> anyhow::Result<()> {
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
 
-    if cache.app_count()? == 0 { cache.upsert_apps(&data::seed_apps())?; }
+    let installed_ids: Vec<String> = cache.get_installed().unwrap_or_default()
+        .into_iter().map(|a| a.id).collect();
+    cache.upsert_apps(&data::seed_apps())?;
+    for id in &installed_ids {
+        let _ = cache.set_installed(id, Some("latest"));
+    }
 
     let installed = cache.get_installed().unwrap_or_default();
     let featured = cache.search("", None).unwrap_or_default();
     let tui_cfg = config::Config::load();
     let provider_priority = tui_cfg.provider_order();
-    let categories = vec![
+    let mut categories = vec!["All Apps"];
+    categories.extend_from_slice(&[
         "Cloud Tools", "DevOps", "Editors", "File Management",
         "Media", "Networking", "Productivity", "Security",
         "System Monitoring", "Text Processing", "Utilities", "Version Control",
-    ];
+    ]);
+    let detected_providers: Vec<String> = providers::detect_providers(Some(&provider_priority))
+        .iter().map(|p| p.name().to_string()).collect();
     cache.init_recent()?;
     let search_history = cache.get_recent_searches().unwrap_or_default();
     cache.init_favorites()?;
     cache.init_history()?;
     let favorites: HashSet<String> = cache.get_favorites().unwrap_or_default().into_iter().collect();
     let history = cache.get_history().unwrap_or_default();
+    let theme_mode = if let Some(ref t) = tui_cfg.theme {
+        if t.to_lowercase() == "dark" { ThemeMode::Dark } else { ThemeMode::Light }
+    } else {
+        ThemeMode::Light
+    };
     let mut state = TuiState {
         provider_priority,
         search_history,
@@ -187,19 +166,18 @@ fn run_tui() -> anyhow::Result<()> {
         selected_category: 0,
         selected_favorite: 0,
         selected_history: 0,
+        selected_update: 0,
         category: None,
-        mode: Mode::Search,
+        mode: Mode::Home,
         detail_app: None,
         detail_scroll: 0,
         input_mode: InputMode::Normal,
         installed,
-        status: "✓ 47 apps — [/] search  [?] help".to_string(),
+        status: String::new(),
         install_output: Vec::new(),
         output_scroll: 0,
         all_categories: categories,
-        show_category_picker: false,
         confirm_msg: None,
-        help_page: 0,
         exit_requested: false,
         operation_in_progress: false,
         output_rx: None,
@@ -209,7 +187,15 @@ fn run_tui() -> anyhow::Result<()> {
         readme_rx: None,
         favorites,
         history,
+        active_tab: 0,
+        focus_pane: FocusPane::Middle,
+        theme_mode,
+        update_selected: HashSet::new(),
+        providers_available: detected_providers,
     };
+
+    // Prefetch first README on startup
+    state.prefetch_tab_readme(&cache);
 
     loop {
         state.poll_output(&cache);
@@ -228,218 +214,525 @@ fn run_tui() -> anyhow::Result<()> {
 
         if !event::poll(Duration::from_millis(100))? { continue; }
         if let Event::Key(key) = event::read()? {
-            match state.mode {
-                Mode::Search => {
-                    if state.show_category_picker {
-                        match key.code {
-                            KeyCode::Esc | KeyCode::Tab => state.show_category_picker = false,
-                            KeyCode::Up | KeyCode::Char('k') => state.selected_category = state.selected_category.saturating_sub(1),
-                            KeyCode::Down | KeyCode::Char('j') => state.selected_category = state.selected_category.saturating_add(1).min(state.all_categories.len().saturating_sub(1)),
-                            KeyCode::Enter => {
-                                let cat = state.all_categories.get(state.selected_category).copied();
-                                state.category = cat.map(|s| s.to_string());
-                                state.show_category_picker = false;
-                                state.refresh_search(&cache);
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        match key.code {
-                            KeyCode::Esc | KeyCode::Char('q') => state.exit_requested = true,
-                            KeyCode::Char('?') => state.mode = Mode::Help,
-                            KeyCode::Char('/') => state.input_mode = InputMode::Search,
-                            KeyCode::Char('i') if !state.operation_in_progress => {
-                                let app = state.results.get(state.selected_search).cloned();
-                                if let Some(a) = app { state.confirm_msg = Some(format!("Install {}?", a.name)); }
-                            }
-                            KeyCode::Char('u') if !state.operation_in_progress => { state.update_all(&cache); }
-                            KeyCode::Char('c') => state.show_category_picker = !state.show_category_picker,
-                            KeyCode::Char('s') => { state.mode = Mode::Installed; state.selected_installed = 0; }
-                            KeyCode::Char('f') => {
-                                if let Some(app) = state.results.get(state.selected_search) {
-                                    let fav = cache.toggle_favorite(&app.id).unwrap_or(false);
-                                    if fav { state.favorites.insert(app.id.clone()); } else { state.favorites.remove(&app.id); }
-                                    state.status = if fav { format!("♥ {} favorited", app.name) } else { format!("♡ {} unfavorited", app.name) };
-                                }
-                            }
-                            KeyCode::Char('h') => { state.history = cache.get_history().unwrap_or_default(); state.selected_history = 0; state.mode = Mode::History; }
-                            KeyCode::Char('F') => { state.mode = Mode::Favorites; state.selected_favorite = 0; }
-                            KeyCode::Enter => {
-                                let app = state.results.get(state.selected_search).cloned();
-                                if let Some(a) = app {
-                                    state.fetch_readme(&a);
-                                    state.detail_app = Some(a); state.detail_scroll = 0; state.mode = Mode::Detail;
-                                }
-                            }
-                            KeyCode::Up | KeyCode::Char('k') => state.selected_search = state.selected_search.saturating_sub(1),
-                            KeyCode::Down | KeyCode::Char('j') => state.selected_search = state.selected_search.saturating_add(1).min(state.results.len().saturating_sub(1)),
-                            KeyCode::Home | KeyCode::Char('g') => state.selected_search = 0,
-                            KeyCode::End | KeyCode::Char('G') => state.selected_search = state.results.len().saturating_sub(1),
-                            _ => {}
-                        }
-                    }
-                }
-                Mode::Detail => match key.code {
-                    KeyCode::Esc | KeyCode::Backspace => { state.mode = Mode::Search; state.detail_app = None; }
-                    KeyCode::Char('i') if !state.operation_in_progress => {
-                        if let Some(ref a) = state.detail_app { state.confirm_msg = Some(format!("Install {}?", a.name)); }
-                    }
-                    KeyCode::Char('x') if !state.operation_in_progress => {
-                        if let Some(ref a) = state.detail_app {
-                            if state.installed.iter().any(|x| x.id == a.id) {
-                                state.confirm_msg = Some(format!("Uninstall {}?", a.name));
-                            }
-                        }
-                    }
-                    KeyCode::Char('f') => {
-                        if let Some(ref a) = state.detail_app {
-                            let fav = cache.toggle_favorite(&a.id).unwrap_or(false);
-                            if fav { state.favorites.insert(a.id.clone()); } else { state.favorites.remove(&a.id); }
-                            state.status = if fav { format!("♥ {} favorited", a.name) } else { format!("♡ {} unfavorited", a.name) };
-                        }
-                    }
-                    KeyCode::Char('v') => {
-                        if let Some(ref a) = state.detail_app {
-                            let v = cache.get_versions(&a.id).unwrap_or_default();
-                            if v.is_empty() { state.status = "No version history for this app".into(); }
-                            else {
-                                let list: Vec<String> = v.iter().map(|(ver, ts)| format!("v{} ({})", ver, &ts[..10])).collect();
-                                state.status = format!("Version history: {}", list.join("  →  "));
-                            }
-                        }
-                    }
-                    KeyCode::Char('S') => {
-                        if let Some(ref a) = state.detail_app {
-                            if let Some(url) = a.screenshots.first() { show_screenshot(url); }
-                        }
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => state.detail_scroll = state.detail_scroll.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Char('j') => state.detail_scroll += 1,
-                    KeyCode::PageUp => state.detail_scroll = state.detail_scroll.saturating_sub(10),
-                    KeyCode::PageDown => state.detail_scroll += 10,
-                    _ => {}
-                },
-                Mode::Confirm => match key.code {
+            // Quit handler (if in Normal mode)
+            if state.input_mode == InputMode::Normal && (key.code == KeyCode::Char('q') || (key.code == KeyCode::Esc && state.mode != Mode::Confirm && state.mode != Mode::Progress)) {
+                state.exit_requested = true;
+            }
+
+            // Confirm Mode
+            if state.mode == Mode::Confirm {
+                match key.code {
                     KeyCode::Char('y') | KeyCode::Enter => {
                         let action = state.confirm_msg.take();
-                        state.mode = Mode::Search;
+                        state.switch_tab_mode();
                         let is_uninstall = action.as_deref().map_or(false, |m| m.contains("Uninstall"));
-                        let app = state.detail_app.clone().or_else(|| state.results.get(state.selected_search).cloned()).or_else(|| state.installed.get(state.selected_installed).cloned());
+                        let app = match state.active_tab {
+                            1 => state.results.get(state.selected_search).cloned(),
+                            2 => state.installed.get(state.selected_installed).cloned(),
+                            4 => {
+                                let mut fav_list: Vec<String> = state.favorites.iter().cloned().collect();
+                                fav_list.sort();
+                                fav_list.get(state.selected_favorite).and_then(|id| cache.get_app(id).unwrap_or(None))
+                            }
+                            _ => None,
+                        };
                         if let Some(a) = app {
                             if is_uninstall { state.run_uninstall_app(&a, &cache); }
                             else { state.run_install_app(&a, &cache); }
                         }
                     }
-                    KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => { state.confirm_msg = None; state.mode = Mode::Search; }
+                    KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => {
+                        state.confirm_msg = None;
+                        state.switch_tab_mode();
+                    }
                     _ => {}
-                },
-                Mode::Progress => match key.code {
-                    KeyCode::Esc | KeyCode::Enter => { state.mode = Mode::Search; state.detail_app = None; }
+                }
+            }
+            // Progress Mode (Command Output screen)
+            else if state.mode == Mode::Progress {
+                match key.code {
+                    KeyCode::Esc | KeyCode::Enter => {
+                        state.switch_tab_mode();
+                    }
                     KeyCode::Up | KeyCode::Char('k') => state.output_scroll = state.output_scroll.saturating_sub(1),
                     KeyCode::Down | KeyCode::Char('j') => state.output_scroll += 1,
                     KeyCode::PageUp => state.output_scroll = state.output_scroll.saturating_sub(10),
                     KeyCode::PageDown => state.output_scroll += 10,
                     _ => {}
-                },
-                Mode::Installed => match key.code {
-                    KeyCode::Esc | KeyCode::Char('s') | KeyCode::Char('q') => {
-                        state.mode = Mode::Search;
-                        state.installed = cache.get_installed().unwrap_or_default();
-                        state.refresh_search(&cache);
-                    }
-                    KeyCode::Char('x') if !state.operation_in_progress => {
-                        let app = state.installed.get(state.selected_installed).cloned();
-                        if let Some(a) = app { state.confirm_msg = Some(format!("Uninstall {}?", a.name)); }
-                    }
-                    KeyCode::Char('f') => {
-                        if let Some(app) = state.installed.get(state.selected_installed) {
-                            let fav = cache.toggle_favorite(&app.id).unwrap_or(false);
-                            if fav { state.favorites.insert(app.id.clone()); } else { state.favorites.remove(&app.id); }
-                            state.status = if fav { format!("♥ {} favorited", app.name) } else { format!("♡ {} unfavorited", app.name) };
-                        }
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => state.selected_installed = state.selected_installed.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Char('j') => state.selected_installed = state.selected_installed.saturating_add(1).min(state.installed.len().saturating_sub(1)),
-                    _ => {}
-                },
-                Mode::Favorites => {
-                    let fav_list: Vec<String> = state.favorites.iter().cloned().collect();
+                }
+            }
+            // Normal / Search Input Modes
+            else {
+                if state.input_mode == InputMode::Search {
                     match key.code {
-                        KeyCode::Esc | KeyCode::Char('q') => state.mode = Mode::Search,
+                        KeyCode::Esc => state.input_mode = InputMode::Normal,
                         KeyCode::Enter => {
-                            if let Some(id) = fav_list.get(state.selected_favorite) {
-                                if let Ok(Some(a)) = cache.get_app(id) {
-                                    state.fetch_readme(&a);
-                                    state.detail_app = Some(a); state.detail_scroll = 0; state.mode = Mode::Detail;
+                            if !state.query.is_empty() {
+                                let _ = cache.add_recent_search(&state.query);
+                                state.search_history.insert(0, state.query.clone());
+                                state.search_history.truncate(10);
+                            }
+                            state.search_history_index = None;
+                            state.input_mode = InputMode::Normal;
+                        }
+                        KeyCode::Backspace => {
+                            state.query.pop();
+                            state.refresh_search(&cache);
+                            if let Some(app) = state.results.first().cloned() {
+                                state.fetch_readme(&app);
+                            }
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            if !state.search_history.is_empty() {
+                                let i = state.search_history_index.unwrap_or(0).saturating_add(1).min(state.search_history.len().saturating_sub(1));
+                                state.search_history_index = Some(i);
+                                state.query = state.search_history[i].clone();
+                                state.refresh_search(&cache);
+                                if let Some(app) = state.results.first().cloned() {
+                                    state.fetch_readme(&app);
                                 }
                             }
                         }
-                        KeyCode::Up | KeyCode::Char('k') => state.selected_favorite = state.selected_favorite.saturating_sub(1),
-                        KeyCode::Down | KeyCode::Char('j') => state.selected_favorite = state.selected_favorite.saturating_add(1).min(state.favorites.len().saturating_sub(1)),
-                        KeyCode::Char('f') => {
-                            if let Some(id) = fav_list.get(state.selected_favorite) {
-                                let _ = cache.toggle_favorite(id);
-                                state.favorites.remove(id);
-                                state.status = "♡ removed from favorites".into();
-                                state.selected_favorite = state.selected_favorite.min(state.favorites.len().saturating_sub(1));
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            if !state.search_history.is_empty() {
+                                match state.search_history_index {
+                                    Some(0) => { state.query.clear(); state.search_history_index = None; }
+                                    Some(i) => {
+                                        let ni = i - 1;
+                                        state.search_history_index = Some(ni);
+                                        state.query = state.search_history[ni].clone();
+                                    }
+                                    None => { state.query.clear(); }
+                                }
+                                state.refresh_search(&cache);
+                                if let Some(app) = state.results.first().cloned() {
+                                    state.fetch_readme(&app);
+                                }
+                            }
+                        }
+                        KeyCode::Char(c) => {
+                            if state.query.len() < MAX_SEARCH_LEN {
+                                state.query.push(c);
+                                state.refresh_search(&cache);
+                                if let Some(app) = state.results.first().cloned() {
+                                    state.fetch_readme(&app);
+                                }
                             }
                         }
                         _ => {}
                     }
-                },
-                Mode::History => match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('h') => state.mode = Mode::Search,
-                    KeyCode::Up | KeyCode::Char('k') => state.selected_history = state.selected_history.saturating_sub(1),
-                    KeyCode::Down | KeyCode::Char('j') => state.selected_history = state.selected_history.saturating_add(1).min(state.history.len().saturating_sub(1)),
-                    _ => {}
-                },
-                Mode::Help => match key.code {
-                    KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => state.mode = Mode::Search,
-                    KeyCode::Right | KeyCode::Char('l') => state.help_page = 1,
-                    KeyCode::Left | KeyCode::Char('h') => state.help_page = 0,
-                    _ => {}
-                },
-            }
-            // search input
-            if state.mode == Mode::Search && state.input_mode == InputMode::Search {
-                match key.code {
-                    KeyCode::Esc => state.input_mode = InputMode::Normal,
-                    KeyCode::Enter => {
-                        if !state.query.is_empty() {
-                            let _ = cache.add_recent_search(&state.query);
-                            state.search_history.insert(0, state.query.clone());
-                            state.search_history.truncate(10);
+                } else {
+                    // Normal Input Mode
+                    match key.code {
+                        // Tab controls
+                        KeyCode::Tab => {
+                            state.active_tab = (state.active_tab + 1) % 7;
+                            state.switch_tab_mode();
+                            state.prefetch_tab_readme(&cache);
                         }
-                        state.search_history_index = None;
-                        state.input_mode = InputMode::Normal;
-                    }
-                    KeyCode::Backspace => { state.query.pop(); state.refresh_search(&cache); }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        if !state.search_history.is_empty() {
-                            let i = state.search_history_index.unwrap_or(0).saturating_add(1).min(state.search_history.len().saturating_sub(1));
-                            state.search_history_index = Some(i);
-                            state.query = state.search_history[i].clone();
-                            state.refresh_search(&cache);
+                        KeyCode::BackTab => {
+                            state.active_tab = (state.active_tab + 6) % 7;
+                            state.switch_tab_mode();
+                            state.prefetch_tab_readme(&cache);
                         }
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if !state.search_history.is_empty() {
-                            match state.search_history_index {
-                                Some(0) => { state.query.clear(); state.search_history_index = None; }
-                                Some(i) => { let ni = i - 1; state.search_history_index = Some(ni); state.query = state.search_history[ni].clone(); }
-                                None => { state.query.clear(); }
+                        KeyCode::Char('1') => { state.active_tab = 0; state.switch_tab_mode(); }
+                        KeyCode::Char('2') => { state.active_tab = 1; state.switch_tab_mode(); state.prefetch_tab_readme(&cache); }
+                        KeyCode::Char('3') => { state.active_tab = 2; state.switch_tab_mode(); state.prefetch_tab_readme(&cache); }
+                        KeyCode::Char('4') => { state.active_tab = 3; state.switch_tab_mode(); }
+                        KeyCode::Char('5') => { state.active_tab = 4; state.switch_tab_mode(); }
+                        KeyCode::Char('6') => { state.active_tab = 5; state.switch_tab_mode(); }
+                        KeyCode::Char('7') => { state.active_tab = 6; state.switch_tab_mode(); }
+
+                        // Theme Toggle
+                        KeyCode::Char('t') => {
+                            state.theme_mode = match state.theme_mode {
+                                ThemeMode::Light => ThemeMode::Dark,
+                                ThemeMode::Dark => ThemeMode::Light,
+                            };
+                        }
+
+                        // Search command
+                        KeyCode::Char('/') if state.active_tab == 1 => {
+                            state.input_mode = InputMode::Search;
+                            state.focus_pane = FocusPane::Middle;
+                        }
+
+                        // Pane Navigation (Left/Right)
+                        KeyCode::Left | KeyCode::Char('h') => {
+                            if state.active_tab == 1 {
+                                match state.focus_pane {
+                                    FocusPane::Middle => {
+                                        state.focus_pane = FocusPane::Left;
+                                    }
+                                    FocusPane::Right => {
+                                        state.focus_pane = FocusPane::Middle;
+                                    }
+                                    _ => {}
+                                }
+                            } else if state.active_tab == 2 || state.active_tab == 4 {
+                                if state.focus_pane == FocusPane::Right {
+                                    state.focus_pane = FocusPane::Left;
+                                }
                             }
-                            state.refresh_search(&cache);
                         }
+                        KeyCode::Right | KeyCode::Char('l') => {
+                            if state.active_tab == 1 {
+                                match state.focus_pane {
+                                    FocusPane::Left => {
+                                        state.focus_pane = FocusPane::Middle;
+                                    }
+                                    FocusPane::Middle => {
+                                        state.focus_pane = FocusPane::Right;
+                                    }
+                                    _ => {}
+                                }
+                            } else if state.active_tab == 2 || state.active_tab == 4 {
+                                if state.focus_pane == FocusPane::Left {
+                                    state.focus_pane = FocusPane::Right;
+                                }
+                            }
+                        }
+
+                        // Up/Down Navigation based on Focused Pane
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            match state.active_tab {
+                                1 => match state.focus_pane {
+                                    FocusPane::Left => {
+                                        state.selected_category = state.selected_category.saturating_sub(1);
+                                        let cat = state.all_categories.get(state.selected_category).copied();
+                                        state.category = if state.selected_category == 0 { None } else { cat.map(|s| s.to_string()) };
+                                        state.refresh_search(&cache);
+                                        if let Some(app) = state.results.first().cloned() {
+                                            state.fetch_readme(&app);
+                                        }
+                                    }
+                                    FocusPane::Middle => {
+                                        state.selected_search = state.selected_search.saturating_sub(1);
+                                        if let Some(app) = state.results.get(state.selected_search).cloned() {
+                                            state.fetch_readme(&app);
+                                        }
+                                        state.detail_scroll = 0;
+                                    }
+                                    FocusPane::Right => {
+                                        state.detail_scroll = state.detail_scroll.saturating_sub(1);
+                                    }
+                                },
+                                2 => match state.focus_pane {
+                                    FocusPane::Left => {
+                                        state.selected_installed = state.selected_installed.saturating_sub(1);
+                                        if let Some(app) = state.installed.get(state.selected_installed).cloned() {
+                                            state.fetch_readme(&app);
+                                        }
+                                        state.detail_scroll = 0;
+                                    }
+                                    FocusPane::Right => {
+                                        state.detail_scroll = state.detail_scroll.saturating_sub(1);
+                                    }
+                                    _ => {}
+                                },
+                                4 => match state.focus_pane {
+                                    FocusPane::Left => {
+                                        state.selected_favorite = state.selected_favorite.saturating_sub(1);
+                                        let mut fav_list: Vec<String> = state.favorites.iter().cloned().collect();
+                                        fav_list.sort();
+                                        if let Some(id) = fav_list.get(state.selected_favorite) {
+                                            if let Ok(Some(app)) = cache.get_app(id) {
+                                                state.fetch_readme(&app);
+                                            }
+                                        }
+                                        state.detail_scroll = 0;
+                                    }
+                                    FocusPane::Right => {
+                                        state.detail_scroll = state.detail_scroll.saturating_sub(1);
+                                    }
+                                    _ => {}
+                                },
+                                3 => {
+                                    state.selected_update = state.selected_update.saturating_sub(1);
+                                }
+                                5 => {
+                                    state.selected_history = state.selected_history.saturating_sub(1);
+                                }
+                                _ => {}
+                            }
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            match state.active_tab {
+                                1 => match state.focus_pane {
+                                    FocusPane::Left => {
+                                        state.selected_category = state.selected_category.saturating_add(1).min(state.all_categories.len().saturating_sub(1));
+                                        let cat = state.all_categories.get(state.selected_category).copied();
+                                        state.category = if state.selected_category == 0 { None } else { cat.map(|s| s.to_string()) };
+                                        state.refresh_search(&cache);
+                                        if let Some(app) = state.results.first().cloned() {
+                                            state.fetch_readme(&app);
+                                        }
+                                    }
+                                    FocusPane::Middle => {
+                                        state.selected_search = state.selected_search.saturating_add(1).min(state.results.len().saturating_sub(1));
+                                        if let Some(app) = state.results.get(state.selected_search).cloned() {
+                                            state.fetch_readme(&app);
+                                        }
+                                        state.detail_scroll = 0;
+                                    }
+                                    FocusPane::Right => {
+                                        state.detail_scroll = state.detail_scroll.saturating_add(1);
+                                    }
+                                },
+                                2 => match state.focus_pane {
+                                    FocusPane::Left => {
+                                        state.selected_installed = state.selected_installed.saturating_add(1).min(state.installed.len().saturating_sub(1));
+                                        if let Some(app) = state.installed.get(state.selected_installed).cloned() {
+                                            state.fetch_readme(&app);
+                                        }
+                                        state.detail_scroll = 0;
+                                    }
+                                    FocusPane::Right => {
+                                        state.detail_scroll = state.detail_scroll.saturating_add(1);
+                                    }
+                                    _ => {}
+                                },
+                                4 => match state.focus_pane {
+                                    FocusPane::Left => {
+                                        let mut fav_list: Vec<String> = state.favorites.iter().cloned().collect();
+                                        fav_list.sort();
+                                        state.selected_favorite = state.selected_favorite.saturating_add(1).min(fav_list.len().saturating_sub(1));
+                                        if let Some(id) = fav_list.get(state.selected_favorite) {
+                                            if let Ok(Some(app)) = cache.get_app(id) {
+                                                state.fetch_readme(&app);
+                                            }
+                                        }
+                                        state.detail_scroll = 0;
+                                    }
+                                    FocusPane::Right => {
+                                        state.detail_scroll = state.detail_scroll.saturating_add(1);
+                                    }
+                                    _ => {}
+                                },
+                                3 => {
+                                    let count = state.installed.len();
+                                    state.selected_update = state.selected_update.saturating_add(1).min(count.saturating_sub(1));
+                                }
+                                5 => {
+                                    state.selected_history = state.selected_history.saturating_add(1).min(state.history.len().saturating_sub(1));
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        // Home / End
+                        KeyCode::Home | KeyCode::Char('g') => {
+                            match state.active_tab {
+                                1 => if state.focus_pane == FocusPane::Middle {
+                                    state.selected_search = 0;
+                                    if let Some(app) = state.results.first().cloned() {
+                                        state.fetch_readme(&app);
+                                    }
+                                    state.detail_scroll = 0;
+                                }
+                                2 => if state.focus_pane == FocusPane::Left {
+                                    state.selected_installed = 0;
+                                    if let Some(app) = state.installed.first().cloned() {
+                                        state.fetch_readme(&app);
+                                    }
+                                    state.detail_scroll = 0;
+                                }
+                                4 => if state.focus_pane == FocusPane::Left {
+                                    state.selected_favorite = 0;
+                                    let mut fav_list: Vec<String> = state.favorites.iter().cloned().collect();
+                                    fav_list.sort();
+                                    if let Some(id) = fav_list.first() {
+                                        if let Ok(Some(app)) = cache.get_app(id) {
+                                            state.fetch_readme(&app);
+                                        }
+                                    }
+                                    state.detail_scroll = 0;
+                                }
+                                _ => {}
+                            }
+                        }
+                        KeyCode::End | KeyCode::Char('G') => {
+                            match state.active_tab {
+                                1 => if state.focus_pane == FocusPane::Middle {
+                                    state.selected_search = state.results.len().saturating_sub(1);
+                                    if let Some(app) = state.results.get(state.selected_search).cloned() {
+                                        state.fetch_readme(&app);
+                                    }
+                                    state.detail_scroll = 0;
+                                }
+                                2 => if state.focus_pane == FocusPane::Left {
+                                    state.selected_installed = state.installed.len().saturating_sub(1);
+                                    if let Some(app) = state.installed.get(state.selected_installed).cloned() {
+                                        state.fetch_readme(&app);
+                                    }
+                                    state.detail_scroll = 0;
+                                }
+                                4 => if state.focus_pane == FocusPane::Left {
+                                    let mut fav_list: Vec<String> = state.favorites.iter().cloned().collect();
+                                    fav_list.sort();
+                                    state.selected_favorite = fav_list.len().saturating_sub(1);
+                                    if let Some(id) = fav_list.get(state.selected_favorite) {
+                                        if let Ok(Some(app)) = cache.get_app(id) {
+                                            state.fetch_readme(&app);
+                                        }
+                                    }
+                                    state.detail_scroll = 0;
+                                }
+                                _ => {}
+                            }
+                        }
+
+                        KeyCode::PageUp => {
+                            state.detail_scroll = state.detail_scroll.saturating_sub(10);
+                        }
+                        KeyCode::PageDown => {
+                            state.detail_scroll += 10;
+                        }
+
+                        // App Installation / Removal
+                        KeyCode::Char('i') if !state.operation_in_progress => {
+                            let app = match state.active_tab {
+                                1 => state.results.get(state.selected_search).cloned(),
+                                2 => state.installed.get(state.selected_installed).cloned(),
+                                4 => {
+                                    let mut fav_list: Vec<String> = state.favorites.iter().cloned().collect();
+                                    fav_list.sort();
+                                    fav_list.get(state.selected_favorite).and_then(|id| cache.get_app(id).unwrap_or(None))
+                                }
+                                _ => None,
+                            };
+                            if let Some(a) = app {
+                                state.confirm_msg = Some(format!("Install {}?", a.name));
+                                state.mode = Mode::Confirm;
+                            }
+                        }
+                        KeyCode::Char('x') if !state.operation_in_progress => {
+                            let app = match state.active_tab {
+                                1 => state.results.get(state.selected_search).cloned(),
+                                2 => state.installed.get(state.selected_installed).cloned(),
+                                4 => {
+                                    let mut fav_list: Vec<String> = state.favorites.iter().cloned().collect();
+                                    fav_list.sort();
+                                    fav_list.get(state.selected_favorite).and_then(|id| cache.get_app(id).unwrap_or(None))
+                                }
+                                _ => None,
+                            };
+                            if let Some(a) = app {
+                                if state.installed.iter().any(|x| x.id == a.id) {
+                                    state.confirm_msg = Some(format!("Uninstall {}?", a.name));
+                                    state.mode = Mode::Confirm;
+                                }
+                            }
+                        }
+
+                        // Favorites Toggle
+                        KeyCode::Char('f') => {
+                            let app = match state.active_tab {
+                                1 => state.results.get(state.selected_search).cloned(),
+                                2 => state.installed.get(state.selected_installed).cloned(),
+                                4 => {
+                                    let mut fav_list: Vec<String> = state.favorites.iter().cloned().collect();
+                                    fav_list.sort();
+                                    fav_list.get(state.selected_favorite).and_then(|id| cache.get_app(id).unwrap_or(None))
+                                }
+                                _ => None,
+                            };
+                            if let Some(a) = app {
+                                let fav = cache.toggle_favorite(&a.id).unwrap_or(false);
+                                if fav {
+                                    state.favorites.insert(a.id.clone());
+                                } else {
+                                    state.favorites.remove(&a.id);
+                                }
+                                state.status = if fav {
+                                    format!("♥ {} favorited", a.name)
+                                } else {
+                                    format!("♡ {} unfavorited", a.name)
+                                };
+                                if state.active_tab == 4 && !fav {
+                                    state.selected_favorite = state.selected_favorite.min(state.favorites.len().saturating_sub(1));
+                                }
+                            }
+                        }
+
+                        // Version history / rollback
+                        KeyCode::Char('v') => {
+                            let app = match state.active_tab {
+                                1 => state.results.get(state.selected_search).cloned(),
+                                2 => state.installed.get(state.selected_installed).cloned(),
+                                4 => {
+                                    let mut fav_list: Vec<String> = state.favorites.iter().cloned().collect();
+                                    fav_list.sort();
+                                    fav_list.get(state.selected_favorite).and_then(|id| cache.get_app(id).unwrap_or(None))
+                                }
+                                _ => None,
+                            };
+                            if let Some(a) = app {
+                                let v = cache.get_versions(&a.id).unwrap_or_default();
+                                if v.is_empty() {
+                                    state.status = "No version history for this app".into();
+                                } else {
+                                    let list: Vec<String> = v.iter().map(|(ver, ts)| format!("v{} ({})", ver, &ts[..10])).collect();
+                                    state.status = format!("Version history: {}", list.join("  →  "));
+                                }
+                            }
+                        }
+
+                        // Update all
+                        KeyCode::Char('u') if !state.operation_in_progress => {
+                            state.update_all(&cache);
+                        }
+
+                        // Show Screenshot
+                        KeyCode::Char('S') => {
+                            let app = match state.active_tab {
+                                1 => state.results.get(state.selected_search).cloned(),
+                                2 => state.installed.get(state.selected_installed).cloned(),
+                                4 => {
+                                    let mut fav_list: Vec<String> = state.favorites.iter().cloned().collect();
+                                    fav_list.sort();
+                                    fav_list.get(state.selected_favorite).and_then(|id| cache.get_app(id).unwrap_or(None))
+                                }
+                                _ => None,
+                            };
+                            if let Some(a) = app {
+                                if let Some(url) = a.screenshots.first() {
+                                    show_screenshot(url);
+                                }
+                            }
+                        }
+
+                        // Detail fullscreen view (Enter)
+                        KeyCode::Enter => {
+                            let app = match state.active_tab {
+                                1 => state.results.get(state.selected_search).cloned(),
+                                2 => state.installed.get(state.selected_installed).cloned(),
+                                4 => {
+                                    let mut fav_list: Vec<String> = state.favorites.iter().cloned().collect();
+                                    fav_list.sort();
+                                    fav_list.get(state.selected_favorite).and_then(|id| cache.get_app(id).unwrap_or(None))
+                                }
+                                _ => None,
+                            };
+                            if let Some(a) = app {
+                                state.fetch_readme(&a);
+                                state.detail_app = Some(a);
+                                state.detail_scroll = 0;
+                                state.mode = Mode::Detail;
+                            }
+                        }
+                        
+                        // Back to Browse
+                        KeyCode::Esc | KeyCode::Char('s') => {
+                            if state.active_tab != 1 {
+                                state.active_tab = 1;
+                                state.switch_tab_mode();
+                                state.prefetch_tab_readme(&cache);
+                            }
+                        }
+
+                        _ => {}
                     }
-                    KeyCode::Char(c) => { if state.query.len() < MAX_SEARCH_LEN { state.query.push(c); state.refresh_search(&cache); } }
-                    _ => {}
-                }
-            }
-            // process confirm after setting it
-            if state.confirm_msg.is_some() {
-                if state.input_mode == InputMode::Normal {
-                    state.mode = Mode::Confirm;
                 }
             }
         }
@@ -451,10 +744,86 @@ fn run_tui() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[derive(PartialEq)]
-enum Mode { Search, Detail, Confirm, Progress, Installed, Help, Favorites, History }
-#[derive(PartialEq)]
+#[derive(PartialEq, Eq, Debug, Copy, Clone)]
+enum Mode { Home, Browse, Detail, Confirm, Progress, Installed, Updates, Help, Favorites, History }
+
+#[derive(PartialEq, Eq, Debug, Copy, Clone)]
 enum InputMode { Normal, Search }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ThemeMode {
+    Light,
+    Dark,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusPane {
+    Left,
+    Middle,
+    Right,
+}
+
+struct Theme {
+    bg: Color,
+    fg: Color,
+    border: Color,
+    border_focused: Color,
+    text_primary: Color,
+    text_secondary: Color,
+    accent: Color,
+    secondary: Color,
+    highlight_bg: Color,
+    highlight_fg: Color,
+    card_bg: Color,
+    success: Color,
+    warning: Color,
+    danger: Color,
+    muted: Color,
+    favorite: Color,
+}
+
+impl Theme {
+    fn get(mode: ThemeMode) -> Self {
+        match mode {
+            ThemeMode::Light => Self {
+                bg: Color::Rgb(250, 251, 252),
+                fg: Color::Rgb(36, 41, 47),
+                border: Color::Rgb(215, 218, 222),
+                border_focused: Color::Rgb(9, 105, 218),
+                text_primary: Color::Rgb(27, 31, 36),
+                text_secondary: Color::Rgb(101, 109, 118),
+                accent: Color::Rgb(9, 105, 218),
+                secondary: Color::Rgb(130, 80, 223),
+                highlight_bg: Color::Rgb(232, 244, 253),
+                highlight_fg: Color::Rgb(9, 105, 218),
+                card_bg: Color::Rgb(241, 243, 246),
+                success: Color::Rgb(26, 127, 55),
+                warning: Color::Rgb(154, 103, 0),
+                danger: Color::Rgb(209, 36, 47),
+                muted: Color::Rgb(139, 148, 158),
+                favorite: Color::Rgb(219, 120, 40),
+            },
+            ThemeMode::Dark => Self {
+                bg: Color::Rgb(13, 17, 23),
+                fg: Color::Rgb(220, 224, 230),
+                border: Color::Rgb(48, 54, 61),
+                border_focused: Color::Rgb(88, 166, 255),
+                text_primary: Color::Rgb(240, 243, 246),
+                text_secondary: Color::Rgb(139, 148, 158),
+                accent: Color::Rgb(88, 166, 255),
+                secondary: Color::Rgb(188, 140, 255),
+                highlight_bg: Color::Rgb(22, 34, 52),
+                highlight_fg: Color::Rgb(88, 166, 255),
+                card_bg: Color::Rgb(22, 27, 34),
+                success: Color::Rgb(63, 185, 80),
+                warning: Color::Rgb(210, 153, 34),
+                danger: Color::Rgb(248, 81, 73),
+                muted: Color::Rgb(110, 118, 129),
+                favorite: Color::Rgb(219, 158, 55),
+            },
+        }
+    }
+}
 
 struct TuiState {
     provider_priority: Vec<String>,
@@ -467,6 +836,7 @@ struct TuiState {
     selected_category: usize,
     selected_favorite: usize,
     selected_history: usize,
+    selected_update: usize,
     category: Option<String>,
     mode: Mode,
     detail_app: Option<models::App>,
@@ -477,9 +847,7 @@ struct TuiState {
     install_output: Vec<(String, bool)>,
     output_scroll: usize,
     all_categories: Vec<&'static str>,
-    show_category_picker: bool,
     confirm_msg: Option<String>,
-    help_page: usize,
     exit_requested: bool,
     operation_in_progress: bool,
     output_rx: Option<mpsc::Receiver<String>>,
@@ -489,6 +857,11 @@ struct TuiState {
     readme_rx: Option<mpsc::Receiver<(String, String)>>,
     favorites: HashSet<String>,
     history: Vec<(String, String, String, bool, String)>,
+    active_tab: usize,
+    focus_pane: FocusPane,
+    theme_mode: ThemeMode,
+    update_selected: HashSet<String>,
+    providers_available: Vec<String>,
 }
 
 impl TuiState {
@@ -694,6 +1067,46 @@ impl TuiState {
         });
         self.mode = Mode::Progress;
     }
+
+    fn switch_tab_mode(&mut self) {
+        self.mode = match self.active_tab {
+            0 => Mode::Home,
+            1 => Mode::Browse,
+            2 => Mode::Installed,
+            3 => Mode::Updates,
+            4 => Mode::Favorites,
+            5 => Mode::History,
+            6 => Mode::Help,
+            _ => Mode::Browse,
+        };
+        self.focus_pane = FocusPane::Middle;
+        self.detail_scroll = 0;
+    }
+
+    fn prefetch_tab_readme(&mut self, cache: &Cache) {
+        match self.active_tab {
+            0 => {
+                if let Some(app) = self.results.get(self.selected_search).cloned() {
+                    self.fetch_readme(&app);
+                }
+            }
+            1 => {
+                if let Some(app) = self.installed.get(self.selected_installed).cloned() {
+                    self.fetch_readme(&app);
+                }
+            }
+            2 => {
+                let mut fav_list: Vec<String> = self.favorites.iter().cloned().collect();
+                fav_list.sort();
+                if let Some(id) = fav_list.get(self.selected_favorite) {
+                    if let Ok(Some(app)) = cache.get_app(id) {
+                        self.fetch_readme(&app);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(300);
@@ -744,355 +1157,1408 @@ fn truncate(s: &str, max: usize) -> String {
 }
 
 fn render(f: &mut Frame, state: &TuiState) {
+    let theme = Theme::get(state.theme_mode);
+    
+    f.render_widget(
+        Block::default().style(Style::default().bg(theme.bg)),
+        f.size(),
+    );
+
+    let main_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(1),
+            Constraint::Length(1),
+        ])
+        .split(f.size());
+
+    render_header_tabs(f, state, &theme, main_chunks[0]);
+
+    let content_area = main_chunks[1];
+    
     match state.mode {
-        Mode::Search => { if state.show_category_picker { render_search_category(f, state) } else { render_search(f, state) } }
-        Mode::Detail => render_detail(f, state),
-        Mode::Confirm => render_confirm(f, state),
-        Mode::Progress => render_output(f, state),
-        Mode::Installed => render_installed(f, state),
-        Mode::Favorites => render_favorites(f, state),
-        Mode::History => render_history(f, state),
-        Mode::Help => render_help(f, state),
+        Mode::Home => render_home_tab(f, state, &theme, content_area),
+        Mode::Browse => render_browse_tab(f, state, &theme, content_area),
+        Mode::Installed => render_installed_tab(f, state, &theme, content_area),
+        Mode::Updates => render_updates_tab(f, state, &theme, content_area),
+        Mode::Favorites => render_favorites_tab(f, state, &theme, content_area),
+        Mode::History => render_history_tab(f, state, &theme, content_area),
+        Mode::Help => render_help_tab(f, state, &theme, content_area),
+        Mode::Detail => render_detail_screen(f, state, &theme, content_area),
+        Mode::Progress => render_progress_screen(f, state, &theme, content_area),
+        Mode::Confirm => {
+            match state.active_tab {
+                1 => render_browse_tab(f, state, &theme, content_area),
+                2 => render_installed_tab(f, state, &theme, content_area),
+                3 => render_updates_tab(f, state, &theme, content_area),
+                4 => render_favorites_tab(f, state, &theme, content_area),
+                5 => render_history_tab(f, state, &theme, content_area),
+                _ => render_home_tab(f, state, &theme, content_area),
+            }
+            render_confirm_popup(f, state, &theme);
+        }
+    }
+
+    render_status_bar(f, state, &theme, main_chunks[2]);
+}
+
+fn render_header_tabs(f: &mut Frame, state: &TuiState, theme: &Theme, area: Rect) {
+    let tabs = vec![
+        "  HOME [1] ",
+        "  BROWSE [2] ",
+        "  INSTALLED [3] ",
+        "  UPDATES [4] ",
+        "  FAVORITES [5] ",
+        "  HISTORY [6] ",
+        "  HELP [7] ",
+    ];
+
+    let active_idx = state.active_tab;
+    let mut spans = vec![Span::styled("  TUI STORE  ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD))];
+    spans.push(Span::styled(" │ ", Style::default().fg(theme.border)));
+
+    for (i, t) in tabs.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" ", Style::default()));
+        }
+        if i == active_idx {
+            spans.push(Span::styled(
+                *t,
+                Style::default()
+                    .bg(theme.highlight_bg)
+                    .fg(theme.highlight_fg)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        } else {
+            spans.push(Span::styled(
+                *t,
+                Style::default().fg(theme.text_secondary),
+            ));
+        }
+    }
+    
+    let line = Line::from(spans);
+    let tab_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.card_bg));
+        
+    let main_tab_text = Paragraph::new(line)
+        .block(tab_block)
+        .style(Style::default().fg(theme.fg));
+
+    f.render_widget(main_tab_text, area);
+}
+
+fn render_status_bar(f: &mut Frame, state: &TuiState, theme: &Theme, area: Rect) {
+    let providers: Vec<&str> = state.providers_available.iter().map(|s| s.as_str()).collect();
+    let provider_str = if providers.is_empty() { "none".to_string() } else { providers.join(" | ") };
+    let fav_count = state.favorites.len();
+    let installed_count = state.installed.len();
+    let total_count = state.results.len();
+    
+    let left = format!(" {} apps ", total_count);
+    let center = format!(" {} installed  |  ♥ {} favorites ", installed_count, fav_count);
+    let right = format!(" {} | ? help ", provider_str);
+    
+    let bar_width = area.width as usize;
+    let padding = bar_width.saturating_sub(left.len() + center.len() + right.len());
+    let left_pad = padding / 2;
+    let right_pad = padding - left_pad;
+    
+    let text = format!("{}{}{}{}{}", 
+        left,
+        " ".repeat(left_pad),
+        center,
+        " ".repeat(right_pad),
+        right,
+    );
+    
+    let status_style = if state.status.starts_with('✓') {
+        Style::default().fg(theme.success).bg(theme.card_bg).add_modifier(Modifier::BOLD)
+    } else if state.status.starts_with('⏳') {
+        Style::default().fg(theme.warning).bg(theme.card_bg).add_modifier(Modifier::BOLD)
+    } else if state.status.starts_with('✗') {
+        Style::default().fg(theme.danger).bg(theme.card_bg).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.text_secondary).bg(theme.card_bg)
+    };
+    
+    let p = Paragraph::new(text).style(status_style);
+    f.render_widget(p, area);
+}
+
+fn render_home_tab(f: &mut Frame, state: &TuiState, theme: &Theme, area: Rect) {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(10),
+            Constraint::Length(1),
+            Constraint::Min(8),
+        ])
+        .split(area);
+
+    let title = Paragraph::new(Line::from(vec![
+        Span::styled("  Welcome to ", Style::default().fg(theme.text_secondary)),
+        Span::styled("TUI STORE", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+    ]));
+    f.render_widget(title, chunks[0]);
+
+    let card_chunks = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+            Constraint::Percentage(25),
+        ])
+        .split(chunks[1]);
+
+    let cards = [
+        ("Installed", format!("{}", state.installed.len()), theme.success),
+        ("Favorites", format!("{}", state.favorites.len()), theme.favorite),
+        ("Available", format!("{}", state.results.len()), theme.accent),
+        ("Providers", format!("{}", state.providers_available.len()), theme.secondary),
+    ];
+
+    for (i, (label, value, color)) in cards.iter().enumerate() {
+        let card_block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.border))
+            .style(Style::default().bg(theme.card_bg))
+            .title(format!(" {} ", label));
+
+        let card_content = Paragraph::new(Line::from(vec![
+            Span::styled(
+                value.clone(),
+                Style::default().fg(*color).add_modifier(Modifier::BOLD),
+            ),
+        ]))
+        .alignment(ratatui::layout::Alignment::Center)
+        .block(card_block);
+
+        f.render_widget(card_content, card_chunks[i]);
+    }
+
+    let actions_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.card_bg))
+        .title(" Quick Actions ");
+
+    let action_lines = vec![
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("  [2] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+            Span::styled("Browse Apps", Style::default().fg(theme.text_primary)),
+        ]),
+        Line::from(vec![
+            Span::styled("  [3] ", Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
+            Span::styled("View Installed", Style::default().fg(theme.text_primary)),
+        ]),
+        Line::from(vec![
+            Span::styled("  [4] ", Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)),
+            Span::styled("Check Updates", Style::default().fg(theme.text_primary)),
+        ]),
+        Line::from(vec![
+            Span::styled("  [/] ", Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+            Span::styled("Search", Style::default().fg(theme.text_primary)),
+        ]),
+    ];
+
+    let actions_p = Paragraph::new(action_lines).block(actions_block);
+    f.render_widget(actions_p, chunks[3]);
+}
+
+fn render_updates_tab(f: &mut Frame, state: &TuiState, theme: &Theme, area: Rect) {
+    let width = area.width;
+    let show_right = width >= 80;
+
+    let constraints = if show_right {
+        vec![Constraint::Percentage(40), Constraint::Percentage(60)]
+    } else {
+        vec![Constraint::Percentage(100), Constraint::Percentage(0)]
+    };
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(constraints)
+        .split(area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.card_bg))
+        .title(format!(" Updates — {} installed ", state.installed.len()));
+
+    if state.installed.is_empty() {
+        let p = Paragraph::new("\n\nNo apps installed.\nBrowse apps to install some!")
+            .alignment(ratatui::layout::Alignment::Center)
+            .style(Style::default().fg(theme.text_secondary))
+            .block(block);
+        f.render_widget(p, cols[0]);
+    } else {
+        let items: Vec<ListItem> = state.installed.iter().enumerate().map(|(i, app)| {
+            let selected = i == state.selected_update;
+            let checkbox = if state.update_selected.contains(&app.id) { "☑ " } else { "☐ " };
+            let style = if selected {
+                Style::default().bg(theme.highlight_bg).fg(theme.highlight_fg).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.text_primary)
+            };
+            let label = format!("  {}{}  v{}", checkbox, app.name, app.version);
+            ListItem::new(Text::from(Span::styled(label, style)))
+        }).collect();
+
+        let list_widget = List::new(items).block(block).highlight_symbol("▸ ");
+        f.render_widget(list_widget, cols[0]);
+    }
+
+    if show_right {
+        let selected_app = state.installed.get(state.selected_update);
+        let preview_block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(theme.border))
+            .style(Style::default().bg(theme.card_bg))
+            .title(" App Details ");
+
+        if let Some(app) = selected_app {
+            let mut lines = vec![
+                Line::from(""),
+                Line::from(Span::styled(format!("  {} v{}", app.name, app.version), Style::default().fg(theme.accent).add_modifier(Modifier::BOLD))),
+                Line::from(""),
+                Line::from(Span::styled(format!("  {}", app.summary), Style::default().fg(theme.text_primary))),
+                Line::from(""),
+                Line::from(Span::styled("  Actions:", Style::default().fg(theme.text_secondary).add_modifier(Modifier::BOLD))),
+                Line::from(vec![
+                    Span::styled("    [Space] ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)),
+                    Span::styled("Toggle selection", Style::default().fg(theme.text_primary)),
+                ]),
+                Line::from(vec![
+                    Span::styled("    [u]     ", Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)),
+                    Span::styled("Update all", Style::default().fg(theme.text_primary)),
+                ]),
+                Line::from(vec![
+                    Span::styled("    [Enter] ", Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
+                    Span::styled("View details", Style::default().fg(theme.text_primary)),
+                ]),
+            ];
+
+            if !app.categories.is_empty() {
+                lines.push(Line::from(""));
+                lines.push(Line::from(vec![
+                    Span::styled("  Category: ", Style::default().fg(theme.text_secondary)),
+                    Span::styled(app.categories.join(", "), Style::default().fg(theme.text_primary)),
+                ]));
+            }
+
+            let p = Paragraph::new(Text::from(lines))
+                .block(preview_block)
+                .wrap(Wrap { trim: false });
+            f.render_widget(p, cols[1]);
+        } else {
+            let p = Paragraph::new("\n\nSelect an app.")
+                .alignment(ratatui::layout::Alignment::Center)
+                .style(Style::default().fg(theme.text_secondary))
+                .block(preview_block);
+            f.render_widget(p, cols[1]);
+        }
     }
 }
 
-fn render_search(f: &mut Frame, state: &TuiState) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(1), Constraint::Length(1)])
-        .split(f.size());
+fn render_browse_tab(f: &mut Frame, state: &TuiState, theme: &Theme, area: Rect) {
+    let width = area.width;
+    let show_left = width >= 110;
+    let show_right = width >= 80;
 
-    let cat = state.category.as_deref().unwrap_or("all");
-    let header = if state.input_mode == InputMode::Search {
-        format!("🔍 Search: {}█", state.query)
+    let constraints = if show_left && show_right {
+        vec![
+            Constraint::Percentage(20),
+            Constraint::Percentage(40),
+            Constraint::Percentage(40),
+        ]
+    } else if show_right {
+        vec![
+            Constraint::Percentage(0),
+            Constraint::Percentage(50),
+            Constraint::Percentage(50),
+        ]
     } else {
-        format!("▶ tui-store  [{}]  {} results  {} installed  ♥{}  |  /search  i:nstall  c:ategory  f:av  h:istory  ?:help  q:quit",
-            cat, state.results.len(), state.installed.len(), state.favorites.len())
+        vec![
+            Constraint::Percentage(0),
+            Constraint::Percentage(100),
+            Constraint::Percentage(0),
+        ]
     };
-    f.render_widget(
-        Paragraph::new(header).style(Style::default().fg(
-            if state.input_mode == InputMode::Search { Color::Yellow } else { Color::Cyan }))
-            .block(Block::default().borders(Borders::ALL)),
-        chunks[0]);
 
-    let area = chunks[1];
-    let visible = (area.height as usize).saturating_sub(2);
-    let has_more = state.results.len() > visible;
-    let scroll_hint = if has_more {
-        let t = if state.selected_search > 0 { "↑" } else { " " };
-        let b = if state.selected_search < state.results.len().saturating_sub(1) { "↓" } else { " " };
-        format!(" {}{} ", t, b)
-    } else { String::new() };
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(constraints)
+        .split(area);
 
-    let width = area.width as usize;
+    // Left Column (Categories sidebar)
+    if show_left {
+        let is_left_focused = state.focus_pane == FocusPane::Left;
+        let border_color = if is_left_focused { theme.border_focused } else { theme.border };
+        
+        let cat_counts: std::collections::HashMap<&str, usize> = {
+            let mut m = std::collections::HashMap::new();
+            for a in &state.results {
+                for c in &a.categories {
+                    *m.entry(c.as_str()).or_default() += 1;
+                }
+            }
+            m
+        };
+
+        let items: Vec<ListItem> = state.all_categories.iter().enumerate().map(|(i, cat)| {
+            let active = if i == 0 { state.category.is_none() } else { state.category.as_deref() == Some(*cat) };
+            
+            let icon = match *cat {
+                "All Apps" => "󰘳 ",
+                "DevOps" => "󰄬 ",
+                "Cloud Tools" => "󰅧 ",
+                "Editors" => "󰏫 ",
+                "File Management" => "󰉋 ",
+                "Media" => "󰕼 ",
+                "Networking" => "󰖩 ",
+                "Productivity" => "󰥔 ",
+                "Security" => "󰦃 ",
+                "System Monitoring" => "󰢮 ",
+                "Text Processing" => "󰦨 ",
+                "Utilities" => "󰪘 ",
+                "Version Control" => "󰊢 ",
+                _ => "○ ",
+            };
+
+            let count_str = if i == 0 {
+                String::new()
+            } else {
+                let count = cat_counts.get(cat).copied().unwrap_or(0);
+                format!(" ({})", count)
+            };
+            
+            let style = if i == state.selected_category && is_left_focused {
+                Style::default().bg(theme.highlight_bg).fg(theme.highlight_fg).add_modifier(Modifier::BOLD)
+            } else if i == state.selected_category {
+                Style::default().bg(theme.card_bg).fg(theme.text_primary).add_modifier(Modifier::BOLD)
+            } else if active {
+                Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.text_primary)
+            };
+
+            ListItem::new(Text::from(Span::styled(format!("{}{}{}", icon, cat, count_str), style)))
+        }).collect();
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(border_color))
+            .style(Style::default().bg(theme.bg))
+            .title(" Categories ");
+            
+        let list = List::new(items).block(block);
+        f.render_widget(list, cols[0]);
+    }
+
+    // Middle Column (Search bar + Results list)
+    let middle_area = cols[1];
+    let middle_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3), // Search Input box
+            Constraint::Min(1),    // App List
+        ])
+        .split(middle_area);
+
+    let is_search_focused = state.input_mode == InputMode::Search;
+    let is_middle_focused = state.focus_pane == FocusPane::Middle;
+    let search_border = if is_search_focused { theme.border_focused } else { theme.border };
+    
+    let search_label = if is_search_focused {
+        format!("   Search: {}█", state.query)
+    } else if state.query.is_empty() {
+        "   Search (Press '/' to type)...".to_string()
+    } else {
+        format!("   Search: {}", state.query)
+    };
+
+    let search_p = Paragraph::new(search_label)
+        .block(Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(search_border))
+            .style(Style::default().bg(theme.bg))
+        )
+        .style(Style::default().fg(if is_search_focused { theme.accent } else { theme.text_secondary }));
+        
+    f.render_widget(search_p, middle_chunks[0]);
+
+    let list_border = if is_middle_focused && !is_search_focused { theme.border_focused } else { theme.border };
     let items: Vec<ListItem> = state.results.iter().enumerate().map(|(i, app)| {
-        let checked = state.installed.iter().any(|a| a.id == app.id);
+        let is_installed = state.installed.iter().any(|a| a.id == app.id);
         let favorited = state.favorites.contains(&app.id);
-        let prefix = if checked { "✓ " } else if favorited { "♥ " } else { "  " };
-        let v = if app.verified { " ✅" } else { "" };
-        let w = if has_advisory(&app.name) { " ⚠" } else { "" };
-        let max_summary = width.saturating_sub(26);
-        let content = format!("{}{}  {}  {}{}{}", prefix, app.name, format_rating(app.rating), truncate(&app.summary, max_summary), v, w);
-        let style = if i == state.selected_search {
-            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
-        } else if checked { Style::default().fg(Color::Green) }
-        else if favorited { Style::default().fg(Color::Magenta) }
-        else { Style::default() };
+        let prefix = if is_installed { "  " } else if favorited { "  " } else { "   " };
+        let verify_badge = if app.verified { " 󰗠" } else { "" };
+        let warning_badge = if has_advisory(&app.name) { " 󰀪" } else { "" };
+        
+        let max_width = middle_chunks[1].width as usize;
+        let name_len = app.name.len();
+        let avail_summary = max_width.saturating_sub(name_len + 25);
+        let summary_text = truncate(&app.summary, avail_summary);
+        
+        let content = format!("{}{:<18}  {:<8}  {}{}{}", 
+            prefix, 
+            truncate(&app.name, 18), 
+            format!("{:.1} ", app.rating), 
+            summary_text,
+            verify_badge, 
+            warning_badge
+        );
+
+        let style = if i == state.selected_search && is_middle_focused {
+            Style::default().bg(theme.highlight_bg).fg(theme.highlight_fg).add_modifier(Modifier::BOLD)
+        } else if i == state.selected_search {
+            Style::default().bg(theme.card_bg).fg(theme.text_primary)
+        } else if is_installed {
+            Style::default().fg(theme.success)
+        } else if favorited {
+            Style::default().fg(theme.secondary)
+        } else {
+            Style::default().fg(theme.text_primary)
+        };
+
         ListItem::new(Text::from(Span::styled(content, style)))
     }).collect();
 
-    f.render_widget(
-        List::new(items).block(Block::default().borders(Borders::ALL).title(format!(" Apps {} ", scroll_hint))),
-        chunks[1]);
+    let scroll_hint = if state.results.len() > middle_chunks[1].height.saturating_sub(2) as usize {
+        let t = if state.selected_search > 0 { "↑" } else { " " };
+        let b = if state.selected_search < state.results.len().saturating_sub(1) { "↓" } else { " " };
+        format!(" {}{} ", t, b)
+    } else {
+        String::new()
+    };
 
-    if !state.status.is_empty() {
-        f.render_widget(
-            Paragraph::new(state.status.as_str()).style(Style::default().fg(
-                if state.status.starts_with('✓') { Color::Green }
-                else if state.status.starts_with('⏳') || state.status.starts_with('✗') { Color::Red }
-                else { Color::DarkGray })),
-            chunks[2]);
+    let title_text = format!(" Apps{} ", scroll_hint);
+    let list_block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(list_border))
+        .style(Style::default().bg(theme.bg))
+        .title(title_text);
+
+    let list_widget = List::new(items)
+        .block(list_block)
+        .highlight_symbol("▎ ");
+        
+    f.render_widget(list_widget, middle_chunks[1]);
+
+    // Right Column (Preview Panel)
+    if show_right {
+        let is_right_focused = state.focus_pane == FocusPane::Right;
+        let right_border = if is_right_focused { theme.border_focused } else { theme.border };
+        
+        render_preview_panel(
+            f, 
+            state.results.get(state.selected_search), 
+            state, 
+            theme, 
+            cols[2], 
+            right_border
+        );
     }
 }
 
-fn render_search_category(f: &mut Frame, state: &TuiState) {
-    let chunks = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Ratio(1, 3), Constraint::Ratio(2, 3)])
-        .split(f.size());
+fn render_preview_panel(
+    f: &mut Frame,
+    app: Option<&models::App>,
+    state: &TuiState,
+    theme: &Theme,
+    area: Rect,
+    border_color: Color,
+) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(border_color))
+        .style(Style::default().bg(theme.bg))
+        .title(" App Preview ");
 
-    let cat_counts: std::collections::HashMap<&str, usize> = {
-        let mut m = std::collections::HashMap::new();
-        for a in &state.results { for c in &a.categories { *m.entry(c.as_str()).or_default() += 1; } }
-        m
+    let app = match app {
+        Some(a) => a,
+        None => {
+            let empty_text = Paragraph::new("\n\nSelect an app to view details.")
+                .alignment(ratatui::layout::Alignment::Center)
+                .style(Style::default().fg(theme.text_secondary))
+                .block(block);
+            f.render_widget(empty_text, area);
+            return;
+        }
     };
-    let items: Vec<ListItem> = state.all_categories.iter().enumerate().map(|(i, cat)| {
-        let active = state.category.as_deref() == Some(cat);
-        let p = if active { "◉ " } else { "○ " };
-        let count = cat_counts.get(cat).copied().unwrap_or(0);
-        let style = if i == state.selected_category {
-            Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
-        } else { Style::default() };
-        ListItem::new(Text::from(Span::styled(format!("{}{}  ({})", p, cat, count), style)))
-    }).collect();
-    f.render_widget(
-        List::new(items).block(Block::default().borders(Borders::ALL).title(" Categories ")),
-        chunks[0]);
 
-    let preview: Vec<ListItem> = state.results.iter().take(10).map(|app| {
-        ListItem::new(Text::from(Span::styled(format!("{}  {}", app.name, format_rating(app.rating)), Style::default())))
-    }).collect();
-    f.render_widget(
-        List::new(preview).block(Block::default().borders(Borders::ALL).title(" Preview ")),
-        chunks[1]);
-}
-
-fn render_detail(f: &mut Frame, state: &TuiState) {
-    let app = match &state.detail_app { Some(a) => a, None => return };
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(1), Constraint::Length(1)])
-        .split(f.size());
-
-    let installed = state.installed.iter().any(|a| a.id == app.id);
+    let is_installed = state.installed.iter().any(|a| a.id == app.id);
     let has_adv = has_advisory(&app.name);
-    let title = format!(" {} v{} {}  {}  {}", app.name, app.version, if app.verified { "✅" } else { "" }, if installed { "[installed]" } else { "" }, if has_adv { "⚠ VULNERABLE" } else { "" });
-    f.render_widget(
-        Paragraph::new(title).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
-            .block(Block::default().borders(Borders::ALL)),
-        chunks[0]);
-
-    let mut info = vec![
-        Span::raw(format!("{}  |  {}  |  ★ {:.1} ({} reviews)\n", app.summary, app.license, app.rating, app.review_count)),
-        Span::raw(format!("Author: {}  |  ", app.author)),
+    let mut text_lines = Vec::new();
+    
+    let mut title_spans = vec![
+        Span::styled(format!(" {} ", app.name), Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("v{}  ", app.version), Style::default().fg(theme.text_secondary)),
     ];
-    if let Some(ref r) = app.repository { info.push(Span::raw(format!("Repo: {}", r))); }
-    else { info.push(Span::raw(format!("Homepage: {}", app.homepage))); }
-    info.push(Span::raw("\n"));
-    if !app.categories.is_empty() { info.push(Span::raw(format!("Categories: {}\n", app.categories.join(", ")))); }
-    if !app.keywords.is_empty() { info.push(Span::raw(format!("Tags: {}\n", app.keywords.join(", ")))); }
-    if !app.platforms.is_empty() { info.push(Span::raw(format!("Platforms: {}\n", app.platforms.join(", ")))); }
+    if app.verified {
+        title_spans.push(Span::styled("󰗠 Verified ", Style::default().fg(theme.success).add_modifier(Modifier::BOLD)));
+    }
+    if is_installed {
+        title_spans.push(Span::styled("󰄬 Installed ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)));
+    }
     if has_adv {
+        title_spans.push(Span::styled("󰀪 Vulnerable ", Style::default().fg(theme.danger).add_modifier(Modifier::BOLD)));
+    }
+    text_lines.push(Line::from(title_spans));
+    text_lines.push(Line::from(""));
+    
+    text_lines.push(Line::from(Span::styled(format!("  {}", app.summary), Style::default().fg(theme.text_primary))));
+    text_lines.push(Line::from(""));
+
+    let grid_style = Style::default().fg(theme.text_secondary);
+    text_lines.push(Line::from(vec![
+        Span::styled("  Rating:    ", grid_style),
+        Span::styled(format!("{:.1}  ({} reviews)", app.rating, app.review_count), Style::default().fg(theme.text_primary)),
+    ]));
+    text_lines.push(Line::from(vec![
+        Span::styled("  License:   ", grid_style),
+        Span::styled(app.license.clone(), Style::default().fg(theme.text_primary)),
+    ]));
+    text_lines.push(Line::from(vec![
+        Span::styled("  Author:    ", grid_style),
+        Span::styled(app.author.clone(), Style::default().fg(theme.text_primary)),
+    ]));
+    
+    let repo_str = app.repository.as_deref().unwrap_or(&app.homepage);
+    text_lines.push(Line::from(vec![
+        Span::styled("  Source:    ", grid_style),
+        Span::styled(repo_str, Style::default().fg(theme.accent)),
+    ]));
+    
+    if !app.categories.is_empty() {
+        text_lines.push(Line::from(vec![
+            Span::styled("  Category:  ", grid_style),
+            Span::styled(app.categories.join(", "), Style::default().fg(theme.text_primary)),
+        ]));
+    }
+    if !app.platforms.is_empty() {
+        text_lines.push(Line::from(vec![
+            Span::styled("  Platform:  ", grid_style),
+            Span::styled(app.platforms.join(", "), Style::default().fg(theme.text_primary)),
+        ]));
+    }
+    
+    if has_adv {
+        text_lines.push(Line::from(""));
+        text_lines.push(Line::from(Span::styled("  ⚠ SECURITY ADVISORY:", Style::default().fg(theme.danger).add_modifier(Modifier::BOLD))));
         let all = models::known_advisories();
         for a in all.iter().filter(|a| app.name.to_lowercase().contains(&a.package.to_lowercase())) {
-            info.push(Span::styled(format!("\n⚠ {}  [{}]  Affects: {}", a.advisory, a.severity, a.affected_versions), Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)));
+            text_lines.push(Line::from(Span::styled(
+                format!("    - {} (Severity: {}) [Affects: {}]", a.advisory, a.severity, a.affected_versions),
+                Style::default().fg(theme.danger)
+            )));
         }
     }
-    info.push(Span::raw(format!("\n{}", app.description)));
+    
+    text_lines.push(Line::from(""));
+    text_lines.push(Line::from(Span::styled("  DESCRIPTION:", Style::default().fg(theme.text_secondary).add_modifier(Modifier::BOLD))));
+    
+    for paragraph in app.description.split('\n') {
+        text_lines.push(Line::from(format!("  {}", paragraph)));
+    }
+    
     if let Some(readme) = state.readme_cache.get(&app.id) {
-        info.push(Span::raw("\n\n── README ──\n"));
-        info.push(Span::raw(readme));
+        text_lines.push(Line::from(""));
+        text_lines.push(Line::from(Span::styled("  ── README ──", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD))));
+        for line in readme.split('\n') {
+            text_lines.push(Line::from(format!("  {}", line)));
+        }
+    } else {
+        text_lines.push(Line::from(""));
+        text_lines.push(Line::from(Span::styled("  (Fetching README...)", Style::default().fg(theme.muted))));
     }
+
     if !app.screenshots.is_empty() {
-        info.push(Span::styled("\n── Screenshots ── [S] to view", Style::default().fg(Color::Blue)));
+        text_lines.push(Line::from(""));
+        text_lines.push(Line::from(Span::styled("  󰏏 [S] View Screenshot", Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD))));
     }
 
-    f.render_widget(
-        Paragraph::new(Text::from(vec![Line::from(info)]))
-            .scroll((state.detail_scroll as u16, 0))
-            .block(Block::default().borders(Borders::ALL).title(" Details ")),
-        chunks[1]);
-
-    let mut footer = "[Esc] Back  ".to_string();
-    if installed { footer.push_str("[x] Uninstall  "); } else { footer.push_str("[i] Install  "); }
-    footer.push_str("[f] Favorite  [v] Versions  ");
-    if !app.screenshots.is_empty() { footer.push_str("[S] Screenshot  "); }
-    footer.push_str("↑↓ PgUp PgDn scroll");
-    if !state.status.is_empty() { footer.push_str(&format!("  |  {}", state.status)); }
-    f.render_widget(Paragraph::new(footer).style(Style::default().fg(Color::DarkGray)), chunks[2]);
+    let paragraph_widget = Paragraph::new(Text::from(text_lines))
+        .block(block)
+        .scroll((state.detail_scroll as u16, 0))
+        .wrap(Wrap { trim: false });
+        
+    f.render_widget(paragraph_widget, area);
 }
 
-fn render_confirm(f: &mut Frame, state: &TuiState) {
-    let msg = match &state.confirm_msg { Some(m) => m.clone(), None => return };
-    let area = f.size();
-    let lines = vec![
-        Line::from(Span::styled(format!(" {}", msg), Style::default().fg(Color::Yellow).add_modifier(Modifier::BOLD))),
-        Line::from(Span::raw("")),
-        Line::from(Span::styled(" [y] Confirm  [n] Cancel", Style::default().fg(Color::Green))),
-    ];
-    let v = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Ratio(1, 3), Constraint::Length(4), Constraint::Ratio(1, 3)])
-        .split(area);
-    f.render_widget(
-        Paragraph::new(Text::from(lines)).alignment(ratatui::layout::Alignment::Center)
-            .block(Block::default().borders(Borders::ALL).title(" Confirm ")),
-        v[1]);
-}
+fn render_installed_tab(f: &mut Frame, state: &TuiState, theme: &Theme, area: Rect) {
+    let width = area.width;
+    let show_right = width >= 80;
 
-fn render_installed(f: &mut Frame, state: &TuiState) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(1), Constraint::Length(1)])
-        .split(f.size());
-
-    f.render_widget(
-        Paragraph::new("📦 Installed Apps").style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
-            .block(Block::default().borders(Borders::ALL)),
-        chunks[0]);
-
-    if state.installed.is_empty() {
-        f.render_widget(
-            Paragraph::new("No apps installed.").style(Style::default().fg(Color::DarkGray))
-                .block(Block::default().borders(Borders::ALL).title(" Installed ")),
-            chunks[1]);
+    let constraints = if show_right {
+        vec![Constraint::Percentage(40), Constraint::Percentage(60)]
     } else {
-        let items: Vec<ListItem> = state.installed.iter().enumerate().map(|(i, app)| {
-            let style = if i == state.selected_installed {
-                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
-            } else { Style::default().fg(Color::Green) };
-            let provider = app.install_commands.keys().next().map(|s| s.as_str()).unwrap_or("?");
-            ListItem::new(Text::from(Span::styled(format!("{}  {}  [{}]", app.name, format_rating(app.rating), provider), style)))
-        }).collect();
-        f.render_widget(
-            List::new(items).block(Block::default().borders(Borders::ALL).title(" Installed ")),
-            chunks[1]);
-    }
-    f.render_widget(Paragraph::new("[s] Search  [x] Uninstall  [f] Favorite  ↑↓ navigate").style(Style::default().fg(Color::DarkGray)), chunks[2]);
-}
-
-fn render_favorites(f: &mut Frame, state: &TuiState) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(1), Constraint::Length(1)])
-        .split(f.size());
-    f.render_widget(
-        Paragraph::new("♥ Favorites").style(Style::default().fg(Color::Magenta).add_modifier(Modifier::BOLD))
-            .block(Block::default().borders(Borders::ALL)),
-        chunks[0]);
-    if state.favorites.is_empty() {
-        f.render_widget(
-            Paragraph::new("No favorites yet. Press f on any app to add it.").style(Style::default().fg(Color::DarkGray))
-                .block(Block::default().borders(Borders::ALL).title(" Favorites ")),
-            chunks[1]);
-    } else {
-        let fav_ids: Vec<&str> = { let mut v: Vec<&str> = state.favorites.iter().map(|s| s.as_str()).collect(); v.sort(); v };
-        let items: Vec<ListItem> = fav_ids.iter().enumerate().map(|(i, id)| {
-            let style = if i == state.selected_favorite {
-                Style::default().fg(Color::Black).bg(Color::Magenta).add_modifier(Modifier::BOLD)
-            } else { Style::default().fg(Color::Magenta) };
-            ListItem::new(Text::from(Span::styled(format!("♥  {}", id), style)))
-        }).collect();
-        f.render_widget(List::new(items).block(Block::default().borders(Borders::ALL).title(" Favorites ")), chunks[1]);
-    }
-    f.render_widget(Paragraph::new("[f] Unfavorite  [Enter] View  [Esc] Back  ↑↓ navigate").style(Style::default().fg(Color::DarkGray)), chunks[2]);
-}
-
-fn render_history(f: &mut Frame, state: &TuiState) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(1), Constraint::Length(1)])
-        .split(f.size());
-    f.render_widget(
-        Paragraph::new("📋 Install History").style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
-            .block(Block::default().borders(Borders::ALL)),
-        chunks[0]);
-    if state.history.is_empty() {
-        f.render_widget(
-            Paragraph::new("No history yet.").style(Style::default().fg(Color::DarkGray))
-                .block(Block::default().borders(Borders::ALL).title(" History ")),
-            chunks[1]);
-    } else {
-        let items: Vec<ListItem> = state.history.iter().enumerate().map(|(i, (_, name, action, ok, time))| {
-            let icon = if *ok { "✓" } else { "✗" };
-            let (fg, act) = match action.as_str() {
-                "install" => (Color::Green, "install"),
-                "uninstall" => (Color::Red, "uninstall"),
-                _ => (Color::Yellow, action.as_str()),
-            };
-            let style = if i == state.selected_history {
-                Style::default().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
-            } else { Style::default().fg(fg) };
-            let ts: &str = time.split('.').next().unwrap_or(time);
-            ListItem::new(Text::from(Span::styled(format!("{} {} {}  {}", icon, act, name, ts), style)))
-        }).collect();
-        f.render_widget(List::new(items).block(Block::default().borders(Borders::ALL).title(" History ")), chunks[1]);
-    }
-    f.render_widget(Paragraph::new("[h/Esc] Back  ↑↓ navigate").style(Style::default().fg(Color::DarkGray)), chunks[2]);
-}
-
-fn render_output(f: &mut Frame, state: &TuiState) {
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(3), Constraint::Min(1), Constraint::Length(1)])
-        .split(f.size());
-
-    let busy = if state.operation_in_progress { " ⏳" } else { "" };
-    f.render_widget(
-        Paragraph::new(format!("{} Output", busy)).style(Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD))
-            .block(Block::default().borders(Borders::ALL)),
-        chunks[0]);
-
-    let lines: Vec<Line> = state.install_output.iter().map(|(t, err)| {
-        let s = if *err { Style::default().fg(Color::Red) }
-            else if t.starts_with('✓') { Style::default().fg(Color::Green) }
-            else if t.starts_with('$') { Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD) }
-            else { Style::default() };
-        Line::from(Span::styled(t.clone(), s))
-    }).collect();
-
-    f.render_widget(
-        Paragraph::new(Text::from(lines)).scroll((state.output_scroll as u16, 0)).wrap(Wrap { trim: false })
-            .block(Block::default().borders(Borders::ALL).title(" Output ")),
-        chunks[1]);
-
-    let hint = if state.operation_in_progress { " Running...  ↑↓ scroll when done" } else { "[Esc] Dismiss  ↑↓ PgUp PgDn scroll" };
-    f.render_widget(Paragraph::new(hint).style(Style::default().fg(Color::DarkGray)), chunks[2]);
-}
-
-fn render_help(f: &mut Frame, state: &TuiState) {
-    let area = f.size();
-    let (title, lines) = if state.help_page == 0 {
-            (" Search Help ", vec![
-            "/          Focus search input", "g / Home   Jump to first result",
-            "G / End    Jump to last result", "↑/k       Scroll up",
-            "↓/j       Scroll down", "Enter     Open app detail",
-            "i         Install app", "c         Filter by category",
-            "f         Toggle favorite", "h         Install history",
-            "s         Show installed list", "u         Update all installed",
-            "?         Toggle help", "q / Esc   Quit",
-            "", "→ for installed / detail / confirm help",
-        ])
-    } else {
-            (" Installed / Detail / Favorites / History / Confirm Help ", vec![
-            "--- INSTALLED ---", "s / Esc   Back to search",
-            "x         Uninstall selected", "f         Toggle favorite",
-            "↑/k       Navigate up", "↓/j       Navigate down", "",
-            "--- DETAIL ---", "i         Install this app",
-            "x         Uninstall this app", "f         Toggle favorite",
-            "v         Version history / rollback", "S         Show screenshot",
-            "↑/k       Scroll description", "↓/j       Scroll description",
-            "PgUp/Dn   Page scroll", "Esc       Back", "",
-            "--- FAVORITES ---", "f         Unfavorite", "Enter     View app",
-            "Esc       Back", "",
-            "--- HISTORY ---", "h / Esc   Back", "↑/k       Navigate",
-            "↓/j       Navigate", "",
-            "--- CONFIRM ---", "y / Enter Confirm action",
-            "n / Esc   Cancel",
-        ])
+        vec![Constraint::Percentage(100), Constraint::Percentage(0)]
     };
 
-    let styled: Vec<Line> = lines.iter().map(|line| {
-        if line.starts_with("---") {
-            Line::from(Span::styled(line.replace('-', "─"), Style::default().fg(Color::Cyan).add_modifier(Modifier::BOLD)))
-        } else if let Some((key, desc)) = line.split_once("  ").filter(|_| line.contains("  ") && !line.starts_with(' ')) {
-            Line::from(vec![Span::styled(key, Style::default().fg(Color::Yellow)), Span::raw("  "), Span::styled(desc, Style::default())])
-        } else { Line::from(Span::raw(line.to_string())) }
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(constraints)
+        .split(area);
+
+    let is_list_focused = state.focus_pane == FocusPane::Left;
+    let list_border = if is_list_focused { theme.border_focused } else { theme.border };
+
+    if state.installed.is_empty() {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(list_border))
+            .style(Style::default().bg(theme.bg))
+            .title(" Installed Apps ");
+            
+        let p = Paragraph::new("\n\nNo apps installed.")
+            .alignment(ratatui::layout::Alignment::Center)
+            .style(Style::default().fg(theme.text_secondary))
+            .block(block);
+        f.render_widget(p, cols[0]);
+    } else {
+        let items: Vec<ListItem> = state.installed.iter().enumerate().map(|(i, app)| {
+            let style = if i == state.selected_installed && is_list_focused {
+                Style::default().bg(theme.highlight_bg).fg(theme.highlight_fg).add_modifier(Modifier::BOLD)
+            } else if i == state.selected_installed {
+                Style::default().bg(theme.card_bg).fg(theme.text_primary)
+            } else {
+                Style::default().fg(theme.success)
+            };
+            
+            let provider = app.install_commands.keys().next().map(|s| s.as_str()).unwrap_or("?");
+            let label = format!("    {}  v{}  [{}]", app.name, app.version, provider);
+            ListItem::new(Text::from(Span::styled(label, style)))
+        }).collect();
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(list_border))
+            .style(Style::default().bg(theme.bg))
+            .title(" Installed Apps ");
+
+        let list_widget = List::new(items)
+            .block(block)
+            .highlight_symbol("▎ ");
+            
+        f.render_widget(list_widget, cols[0]);
+    }
+
+    if show_right {
+        let is_right_focused = state.focus_pane == FocusPane::Right;
+        let right_border = if is_right_focused { theme.border_focused } else { theme.border };
+        
+        render_preview_panel(
+            f, 
+            state.installed.get(state.selected_installed), 
+            state, 
+            theme, 
+            cols[1], 
+            right_border
+        );
+    }
+}
+
+fn render_favorites_tab(f: &mut Frame, state: &TuiState, theme: &Theme, area: Rect) {
+    let width = area.width;
+    let show_right = width >= 80;
+
+    let constraints = if show_right {
+        vec![Constraint::Percentage(40), Constraint::Percentage(60)]
+    } else {
+        vec![Constraint::Percentage(100), Constraint::Percentage(0)]
+    };
+
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints(constraints)
+        .split(area);
+
+    let is_list_focused = state.focus_pane == FocusPane::Left;
+    let list_border = if is_list_focused { theme.border_focused } else { theme.border };
+
+    let fav_list: Vec<String> = {
+        let mut v: Vec<String> = state.favorites.iter().cloned().collect();
+        v.sort();
+        v
+    };
+
+    if fav_list.is_empty() {
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(list_border))
+            .style(Style::default().bg(theme.bg))
+            .title(" Favorites ");
+            
+        let p = Paragraph::new("\n\nNo favorited apps yet.\nPress 'f' on any app to favorite.")
+            .alignment(ratatui::layout::Alignment::Center)
+            .style(Style::default().fg(theme.text_secondary))
+            .block(block);
+        f.render_widget(p, cols[0]);
+    } else {
+        let items: Vec<ListItem> = fav_list.iter().enumerate().map(|(i, id)| {
+            let style = if i == state.selected_favorite && is_list_focused {
+                Style::default().bg(theme.highlight_bg).fg(theme.highlight_fg).add_modifier(Modifier::BOLD)
+            } else if i == state.selected_favorite {
+                Style::default().bg(theme.card_bg).fg(theme.text_primary)
+            } else {
+                Style::default().fg(theme.secondary)
+            };
+            
+            ListItem::new(Text::from(Span::styled(format!("    {}", id), style)))
+        }).collect();
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .border_type(BorderType::Rounded)
+            .border_style(Style::default().fg(list_border))
+            .style(Style::default().bg(theme.bg))
+            .title(" Favorites ");
+
+        let list_widget = List::new(items)
+            .block(block)
+            .highlight_symbol("▎ ");
+            
+        f.render_widget(list_widget, cols[0]);
+    }
+
+    if show_right {
+        let is_right_focused = state.focus_pane == FocusPane::Right;
+        let right_border = if is_right_focused { theme.border_focused } else { theme.border };
+        
+        let selected_app = if fav_list.is_empty() {
+            None
+        } else {
+            fav_list.get(state.selected_favorite)
+                .and_then(|id| state.results.iter().find(|a| a.id == *id).cloned())
+        };
+        
+        render_preview_panel(
+            f, 
+            selected_app.as_ref(), 
+            state, 
+            theme, 
+            cols[1], 
+            right_border
+        );
+    }
+}
+
+fn render_history_tab(f: &mut Frame, state: &TuiState, theme: &Theme, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.bg))
+        .title(" Install History ");
+
+    if state.history.is_empty() {
+        let p = Paragraph::new("\n\nNo history entries yet.")
+            .alignment(ratatui::layout::Alignment::Center)
+            .style(Style::default().fg(theme.text_secondary))
+            .block(block);
+        f.render_widget(p, area);
+        return;
+    }
+
+    let header_cells = vec!["Status", "Action", "App Name", "Date/Time", "Error Details"]
+        .into_iter()
+        .map(|h| Cell::from(Span::styled(h, Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD))));
+        
+    let header = Row::new(header_cells)
+        .style(Style::default().bg(theme.card_bg))
+        .height(1);
+
+    let rows: Vec<Row> = state.history.iter().enumerate().map(|(i, (_, name, action, ok, time))| {
+        let status_cell = if *ok {
+            Cell::from(Span::styled("  󰄬  ", Style::default().fg(theme.success).add_modifier(Modifier::BOLD)))
+        } else {
+            Cell::from(Span::styled("  󰀪  ", Style::default().fg(theme.danger).add_modifier(Modifier::BOLD)))
+        };
+
+        let action_style = match action.as_str() {
+            "install" => Style::default().fg(theme.success),
+            "uninstall" => Style::default().fg(theme.danger),
+            _ => Style::default().fg(theme.warning),
+        };
+        
+        let action_cell = Cell::from(Span::styled(action.clone(), action_style));
+        let name_cell = Cell::from(Span::styled(name.clone(), Style::default().fg(theme.text_primary)));
+        
+        let ts: &str = time.split('.').next().unwrap_or(time);
+        let time_cell = Cell::from(Span::styled(ts.to_string(), Style::default().fg(theme.text_secondary)));
+        
+        let err_cell = Cell::from(Span::styled(
+            if *ok { "".to_string() } else { "Failed".to_string() },
+            Style::default().fg(theme.text_secondary)
+        ));
+
+        let row_style = if i == state.selected_history {
+            Style::default().bg(theme.highlight_bg)
+        } else {
+            Style::default()
+        };
+
+        Row::new(vec![status_cell, action_cell, name_cell, time_cell, err_cell])
+            .style(row_style)
+            .height(1)
     }).collect();
 
-    let v = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Ratio(1, 4), Constraint::Ratio(2, 4), Constraint::Ratio(1, 4)])
+    let table = Table::new(rows, [
+        Constraint::Length(10), // Status
+        Constraint::Length(12), // Action
+        Constraint::Length(25), // App Name
+        Constraint::Length(25), // Date/Time
+        Constraint::Min(10),    // Error Details
+    ])
+    .header(header)
+    .block(block)
+    .column_spacing(1);
+
+    f.render_widget(table, area);
+}
+
+fn render_help_tab(f: &mut Frame, _state: &TuiState, theme: &Theme, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.bg))
+        .title("  Shortcuts & Documentation ");
+
+    let help_grid = vec![
+        ("󰘳 GLOBAL NAVIGATION", vec![
+            ("Tab / Shift-Tab", "Cycle through tabs"),
+            ("1 - 5", "Jump directly to tabs"),
+            ("t", "Toggle between Light and Dark themes"),
+            ("q / Esc", "Quit application"),
+        ]),
+        ("󰏖 SIDEBAR & PANE FOCUS", vec![
+            ("h / l / Left / Right", "Move focus between left/middle/right columns"),
+            ("j / k / Up / Down", "Navigate lists inside the focused column"),
+            ("PageUp / PageDown", "Scroll the app preview README directly"),
+        ]),
+        ("󰪘 APP ACTIONS", vec![
+            ("/", "Focus search input (Browse tab only)"),
+            ("Enter", "Open immersive details screen for active app"),
+            ("i", "Install selected app"),
+            ("x", "Uninstall selected app"),
+            ("f", "Toggle app in Favorites"),
+            ("v", "Display version history of selected app"),
+            ("u", "Update all installed applications"),
+            ("S", "View screenshot (requires chafa/kitty)"),
+        ]),
+    ];
+
+    let mut text_lines = Vec::new();
+    text_lines.push(Line::from(""));
+    text_lines.push(Line::from(Span::styled("  tui-store Keyboard Shortcuts Reference  ", Style::default().bg(theme.highlight_bg).fg(theme.highlight_fg).add_modifier(Modifier::BOLD))));
+    text_lines.push(Line::from(""));
+
+    for (section, keys) in help_grid {
+        text_lines.push(Line::from(Span::styled(format!("  {}", section), Style::default().fg(theme.accent).add_modifier(Modifier::BOLD))));
+        for (key, desc) in keys {
+            text_lines.push(Line::from(vec![
+                Span::styled(format!("    {:20}", key), Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)),
+                Span::styled(format!(" -  {}", desc), Style::default().fg(theme.text_primary)),
+            ]));
+        }
+        text_lines.push(Line::from(""));
+    }
+
+    let p = Paragraph::new(Text::from(text_lines))
+        .block(block)
+        .wrap(Wrap { trim: false });
+        
+    f.render_widget(p, area);
+}
+
+fn render_confirm_popup(f: &mut Frame, state: &TuiState, theme: &Theme) {
+    let msg = match &state.confirm_msg {
+        Some(m) => m,
+        None => return,
+    };
+
+    let area = centered_rect(50, 20, f.size());
+    
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.warning))
+        .style(Style::default().bg(theme.bg))
+        .title("  Confirm Action ");
+
+    let spans = vec![
+        Line::from(""),
+        Line::from(Span::styled(format!("  {}", msg), Style::default().fg(theme.text_primary).add_modifier(Modifier::BOLD))),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("   [y] ", Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
+            Span::styled("Confirm   ", Style::default().fg(theme.text_primary)),
+            Span::styled("[n] ", Style::default().fg(theme.danger).add_modifier(Modifier::BOLD)),
+            Span::styled("Cancel", Style::default().fg(theme.text_primary)),
+        ]),
+    ];
+
+    let p = Paragraph::new(Text::from(spans))
+        .block(block)
+        .alignment(ratatui::layout::Alignment::Center);
+
+    f.render_widget(ratatui::widgets::Clear, area);
+    f.render_widget(p, area);
+}
+
+fn render_detail_screen(f: &mut Frame, state: &TuiState, theme: &Theme, area: Rect) {
+    let app = match &state.detail_app {
+        Some(a) => a,
+        None => return,
+    };
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.bg))
+        .title(format!(" 󰏖 App Details: {} ", app.name));
+
+    let split = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(33), Constraint::Percentage(67)])
         .split(area);
-    f.render_widget(
-        Paragraph::new(Text::from(styled)).alignment(ratatui::layout::Alignment::Center)
-            .block(Block::default().borders(Borders::ALL).title(title)),
-        v[1]);
+
+    let mut left_lines = Vec::new();
+    left_lines.push(Line::from(""));
+    left_lines.push(Line::from(Span::styled(format!("  {} v{}", app.name, app.version), Style::default().fg(theme.accent).add_modifier(Modifier::BOLD))));
+    left_lines.push(Line::from(""));
+    
+    let is_installed = state.installed.iter().any(|x| x.id == app.id);
+    let status_text = if is_installed { "󰄬 Installed" } else { "Not installed" };
+    let status_style = if is_installed { Style::default().fg(theme.success) } else { Style::default().fg(theme.muted) };
+    left_lines.push(Line::from(vec![
+        Span::styled("  Status:     ", Style::default().fg(theme.text_secondary)),
+        Span::styled(status_text, status_style.add_modifier(Modifier::BOLD)),
+    ]));
+    
+    left_lines.push(Line::from(vec![
+        Span::styled("  Rating:     ", Style::default().fg(theme.text_secondary)),
+        Span::styled(format!("{:.1} ", app.rating), Style::default().fg(theme.text_primary)),
+    ]));
+    
+    left_lines.push(Line::from(vec![
+        Span::styled("  License:    ", Style::default().fg(theme.text_secondary)),
+        Span::styled(app.license.clone(), Style::default().fg(theme.text_primary)),
+    ]));
+
+    left_lines.push(Line::from(vec![
+        Span::styled("  Author:     ", Style::default().fg(theme.text_secondary)),
+        Span::styled(app.author.clone(), Style::default().fg(theme.text_primary)),
+    ]));
+
+    let home = &app.homepage;
+    left_lines.push(Line::from(vec![
+        Span::styled("  Homepage:   ", Style::default().fg(theme.text_secondary)),
+        Span::styled(truncate(home, 22), Style::default().fg(theme.accent)),
+    ]));
+
+    if let Some(ref r) = app.repository {
+        left_lines.push(Line::from(vec![
+            Span::styled("  Repository: ", Style::default().fg(theme.text_secondary)),
+            Span::styled(truncate(r, 22), Style::default().fg(theme.accent)),
+        ]));
+    }
+    
+    if !app.categories.is_empty() {
+        left_lines.push(Line::from(vec![
+            Span::styled("  Categories: ", Style::default().fg(theme.text_secondary)),
+            Span::styled(app.categories.join(", "), Style::default().fg(theme.text_primary)),
+        ]));
+    }
+
+    if !app.platforms.is_empty() {
+        left_lines.push(Line::from(vec![
+            Span::styled("  Platforms:  ", Style::default().fg(theme.text_secondary)),
+            Span::styled(app.platforms.join(", "), Style::default().fg(theme.text_primary)),
+        ]));
+    }
+
+    left_lines.push(Line::from(""));
+    left_lines.push(Line::from("  ACTIONS:"));
+    left_lines.push(Line::from(vec![
+        Span::styled("    [i] ", Style::default().fg(theme.success).add_modifier(Modifier::BOLD)),
+        Span::styled("Install app", Style::default().fg(theme.text_primary)),
+    ]));
+    if is_installed {
+        left_lines.push(Line::from(vec![
+            Span::styled("    [x] ", Style::default().fg(theme.danger).add_modifier(Modifier::BOLD)),
+            Span::styled("Uninstall app", Style::default().fg(theme.text_primary)),
+        ]));
+    }
+    left_lines.push(Line::from(vec![
+        Span::styled("    [f] ", Style::default().fg(theme.secondary).add_modifier(Modifier::BOLD)),
+        Span::styled("Toggle favorite", Style::default().fg(theme.text_primary)),
+    ]));
+    left_lines.push(Line::from(vec![
+        Span::styled("    [v] ", Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)),
+        Span::styled("Version history", Style::default().fg(theme.text_primary)),
+    ]));
+    left_lines.push(Line::from(vec![
+        Span::styled("    [Esc] ", Style::default().fg(theme.muted).add_modifier(Modifier::BOLD)),
+        Span::styled("Back to search", Style::default().fg(theme.text_primary)),
+    ]));
+
+    let metadata_p = Paragraph::new(Text::from(left_lines))
+        .block(Block::default().borders(Borders::RIGHT).border_style(Style::default().fg(theme.border)));
+
+    f.render_widget(metadata_p, split[0]);
+
+    let mut readme_lines = Vec::new();
+    readme_lines.push(Line::from(""));
+    readme_lines.push(Line::from(Span::styled("  󰈺 README / DESCRIPTION  ", Style::default().bg(theme.highlight_bg).fg(theme.highlight_fg).add_modifier(Modifier::BOLD))));
+    readme_lines.push(Line::from(""));
+    
+    for line in app.description.split('\n') {
+        readme_lines.push(Line::from(format!("  {}", line)));
+    }
+
+    if let Some(readme) = state.readme_cache.get(&app.id) {
+        readme_lines.push(Line::from(""));
+        readme_lines.push(Line::from(Span::styled("  ── GITHUB README ──  ", Style::default().fg(theme.accent).add_modifier(Modifier::BOLD))));
+        readme_lines.push(Line::from(""));
+        for line in readme.split('\n') {
+            readme_lines.push(Line::from(format!("  {}", line)));
+        }
+    } else {
+        readme_lines.push(Line::from(""));
+        readme_lines.push(Line::from(Span::styled("  (Fetching raw README from GitHub...)", Style::default().fg(theme.muted))));
+    }
+
+    let readme_p = Paragraph::new(Text::from(readme_lines))
+        .block(Block::default())
+        .scroll((state.detail_scroll as u16, 0))
+        .wrap(Wrap { trim: false });
+        
+    f.render_widget(readme_p, split[1]);
+    f.render_widget(block, area);
+}
+
+fn render_progress_screen(f: &mut Frame, state: &TuiState, theme: &Theme, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(theme.border))
+        .style(Style::default().bg(theme.bg))
+        .title(" 󰥔 Task Execution Logs ");
+
+    let log_chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(1),
+        ])
+        .split(area);
+
+    let busy_icon = if state.operation_in_progress { "⏳  Running..." } else { "󰄬  Finished" };
+    let indicator_style = if state.operation_in_progress {
+        Style::default().fg(theme.warning).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(theme.success).add_modifier(Modifier::BOLD)
+    };
+    
+    let indicator = Paragraph::new(format!("  Status: {}  |  Press [Esc] or [Enter] to return.", busy_icon))
+        .block(Block::default().borders(Borders::BOTTOM).border_type(BorderType::Rounded).border_style(Style::default().fg(theme.border)))
+        .style(indicator_style);
+        
+    f.render_widget(indicator, log_chunks[0]);
+
+    let lines: Vec<Line> = state.install_output.iter().map(|(t, err)| {
+        let style = if *err {
+            Style::default().fg(theme.danger)
+        } else if t.starts_with('✓') || t.starts_with('󰄬') {
+            Style::default().fg(theme.success)
+        } else if t.starts_with('$') {
+            Style::default().fg(theme.accent).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.text_primary)
+        };
+        Line::from(Span::styled(format!("  {}", t), style))
+    }).collect();
+
+    let output_p = Paragraph::new(Text::from(lines))
+        .scroll((state.output_scroll as u16, 0))
+        .wrap(Wrap { trim: false });
+        
+    f.render_widget(output_p, log_chunks[1]);
+    f.render_widget(block, area);
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
+    let popup_layout = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(r);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(popup_layout[1])[1]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn test_app() -> models::App {
+        models::App {
+            id: "bat".into(), name: "bat".into(), summary: "A cat(1) clone".into(),
+            description: "A cat(1) clone with syntax highlighting.".into(),
+            homepage: "https://github.com/sharkdp/bat".into(), repository: None,
+            author: "sharkdp".into(), license: "MIT".into(),
+            categories: vec!["Utilities".into()], keywords: vec![],
+            platforms: vec!["linux".into(), "macos".into()], rating: 4.8, review_count: 100,
+            verified: true, install_commands: [("brew".into(), "brew install bat".into())].into(),
+            icon_url: None, screenshots: vec![], version: "0.24.0".into(),
+        }
+    }
+
+    fn test_state() -> TuiState {
+        let _cache = Cache::open_in_memory().unwrap();
+        let installed = vec![test_app()];
+        TuiState {
+            provider_priority: vec![],
+            search_history: vec![],
+            search_history_index: None,
+            query: String::new(),
+            results: vec![test_app()],
+            selected_search: 0,
+            selected_installed: 0,
+            selected_category: 0,
+            selected_favorite: 0,
+            selected_history: 0,
+            selected_update: 0,
+            category: None,
+            mode: Mode::Home,
+            detail_app: None,
+            detail_scroll: 0,
+            input_mode: InputMode::Normal,
+            installed,
+            status: "✓ ready".to_string(),
+            install_output: Vec::new(),
+            output_scroll: 0,
+            all_categories: vec!["All Apps", "Utilities"],
+            confirm_msg: None,
+            exit_requested: false,
+            operation_in_progress: false,
+            output_rx: None,
+            pending_app_id: None,
+            pending_is_install: false,
+            readme_cache: std::collections::HashMap::new(),
+            readme_rx: None,
+            favorites: HashSet::new(),
+            history: Vec::new(),
+            active_tab: 1,
+            focus_pane: FocusPane::Middle,
+            theme_mode: ThemeMode::Light,
+            update_selected: HashSet::new(),
+            providers_available: vec!["brew".into()],
+        }
+    }
+
+    #[test]
+    fn render_browse_tab_does_not_panic() {
+        let state = test_state();
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &state)).unwrap();
+    }
+
+    #[test]
+    fn render_browse_shows_seeded_app_names() {
+        let cache = Cache::open_in_memory().unwrap();
+        cache.upsert_apps(&data::seed_apps()).unwrap();
+        let apps = cache.search("", None).unwrap();
+        let state = TuiState {
+            provider_priority: vec![],
+            search_history: vec![],
+            search_history_index: None,
+            query: String::new(),
+            results: apps,
+            selected_search: 0,
+            selected_installed: 0,
+            selected_category: 0,
+            selected_favorite: 0,
+            selected_history: 0,
+            selected_update: 0,
+            category: None,
+            mode: Mode::Browse,
+            detail_app: None,
+            detail_scroll: 0,
+            input_mode: InputMode::Normal,
+            installed: vec![],
+            status: "✓ ready".to_string(),
+            install_output: Vec::new(),
+            output_scroll: 0,
+            all_categories: vec!["All Apps", "Utilities"],
+            confirm_msg: None,
+            exit_requested: false,
+            operation_in_progress: false,
+            output_rx: None,
+            pending_app_id: None,
+            pending_is_install: false,
+            readme_cache: std::collections::HashMap::new(),
+            readme_rx: None,
+            favorites: HashSet::new(),
+            history: Vec::new(),
+            active_tab: 1,
+            focus_pane: FocusPane::Middle,
+            theme_mode: ThemeMode::Light,
+            update_selected: HashSet::new(),
+            providers_available: vec!["brew".into()],
+        };
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &state)).unwrap();
+        let buf = terminal.backend().buffer();
+        let rendered: String = buf.content.iter().map(|c| c.symbol()).collect();
+        assert!(rendered.contains("bat"), "expected 'bat' in rendered output");
+        assert!(rendered.contains("ripgrep"), "expected 'ripgrep' in rendered output");
+    }
+
+    #[test]
+    fn render_installed_tab_does_not_panic() {
+        let mut state = test_state();
+        state.active_tab = 2;
+        state.switch_tab_mode();
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &state)).unwrap();
+    }
+
+    #[test]
+    fn render_favorites_tab_does_not_panic() {
+        let mut state = test_state();
+        state.active_tab = 4;
+        state.switch_tab_mode();
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &state)).unwrap();
+    }
+
+    #[test]
+    fn render_history_tab_does_not_panic() {
+        let mut state = test_state();
+        state.active_tab = 5;
+        state.switch_tab_mode();
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &state)).unwrap();
+    }
+
+    #[test]
+    fn render_detail_screen_does_not_panic() {
+        let mut state = test_state();
+        state.mode = Mode::Detail;
+        state.detail_app = Some(test_app());
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &state)).unwrap();
+    }
+
+    #[test]
+    fn render_confirm_popup_does_not_panic() {
+        let mut state = test_state();
+        state.mode = Mode::Confirm;
+        state.confirm_msg = Some("Install bat?".into());
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &state)).unwrap();
+    }
+
+    #[test]
+    fn render_progress_screen_does_not_panic() {
+        let mut state = test_state();
+        state.mode = Mode::Progress;
+        state.install_output.push(("$ brew install bat".into(), false));
+        state.install_output.push(("✓ success".into(), false));
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &state)).unwrap();
+    }
+
+    #[test]
+    fn render_help_tab_does_not_panic() {
+        let mut state = test_state();
+        state.active_tab = 6;
+        state.switch_tab_mode();
+        let backend = TestBackend::new(120, 40);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &state)).unwrap();
+    }
+
+    #[test]
+    fn state_switch_tab_mode_sets_correct_mode() {
+        let mut s = test_state();
+        s.active_tab = 0; s.switch_tab_mode(); assert_eq!(s.mode, Mode::Home);
+        s.active_tab = 1; s.switch_tab_mode(); assert_eq!(s.mode, Mode::Browse);
+        s.active_tab = 2; s.switch_tab_mode(); assert_eq!(s.mode, Mode::Installed);
+        s.active_tab = 3; s.switch_tab_mode(); assert_eq!(s.mode, Mode::Updates);
+        s.active_tab = 4; s.switch_tab_mode(); assert_eq!(s.mode, Mode::Favorites);
+        s.active_tab = 5; s.switch_tab_mode(); assert_eq!(s.mode, Mode::History);
+        s.active_tab = 6; s.switch_tab_mode(); assert_eq!(s.mode, Mode::Help);
+    }
+
+    #[test]
+    fn state_switch_tab_resets_focus_and_scroll() {
+        let mut s = test_state();
+        s.detail_scroll = 99;
+        s.focus_pane = FocusPane::Right;
+        s.switch_tab_mode();
+        assert_eq!(s.detail_scroll, 0);
+        assert_eq!(s.focus_pane, FocusPane::Middle);
+    }
+
+    #[test]
+    fn state_theme_toggle_cycles() {
+        let mut s = test_state();
+        assert_eq!(s.theme_mode, ThemeMode::Light);
+        s.theme_mode = ThemeMode::Dark;
+        assert_eq!(s.theme_mode, ThemeMode::Dark);
+    }
+
+    #[test]
+    fn theme_colors_dark_are_different_from_light() {
+        let light = Theme::get(ThemeMode::Light);
+        let dark = Theme::get(ThemeMode::Dark);
+        assert_ne!(light.bg, dark.bg);
+        assert_ne!(light.fg, dark.fg);
+    }
 
     #[test]
     fn format_rating_full_stars() {

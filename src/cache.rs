@@ -19,6 +19,14 @@ impl Cache {
         Ok(cache)
     }
 
+    #[cfg(test)]
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let cache = Cache { conn };
+        cache.migrate()?;
+        Ok(cache)
+    }
+
     fn migrate(&self) -> Result<()> {
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS apps (
@@ -56,6 +64,37 @@ impl Cache {
             );
             CREATE INDEX IF NOT EXISTS idx_versions_app ON versions(app_id);",
         )?;
+        let cols: Vec<String> = {
+            let mut stmt = self.conn.prepare("PRAGMA table_info(apps)")?;
+            let rows: Vec<String> = stmt.query_map([], |r| r.get::<_, String>(1))?
+                .filter_map(|r| r.ok())
+                .collect();
+            rows
+        };
+        let missing: &[(&str, &str)] = &[
+            ("description", "TEXT NOT NULL DEFAULT ''"),
+            ("repository", "TEXT"),
+            ("homepage", "TEXT NOT NULL DEFAULT ''"),
+            ("author", "TEXT NOT NULL DEFAULT ''"),
+            ("license", "TEXT NOT NULL DEFAULT ''"),
+            ("categories", "TEXT NOT NULL DEFAULT '[]'"),
+            ("keywords", "TEXT NOT NULL DEFAULT '[]'"),
+            ("platforms", "TEXT NOT NULL DEFAULT '[]'"),
+            ("rating", "REAL NOT NULL DEFAULT 0.0"),
+            ("review_count", "INTEGER NOT NULL DEFAULT 0"),
+            ("verified", "INTEGER NOT NULL DEFAULT 0"),
+            ("install_commands", "TEXT NOT NULL DEFAULT '{}'"),
+            ("icon_url", "TEXT"),
+            ("screenshots", "TEXT NOT NULL DEFAULT '[]'"),
+            ("version", "TEXT NOT NULL DEFAULT ''"),
+            ("installed", "INTEGER NOT NULL DEFAULT 0"),
+            ("installed_version", "TEXT"),
+        ];
+        for (name, typedef) in missing {
+            if !cols.iter().any(|c| c == name) {
+                let _ = self.conn.execute_batch(&format!("ALTER TABLE apps ADD COLUMN {} {};", name, typedef));
+            }
+        }
         Ok(())
     }
 
