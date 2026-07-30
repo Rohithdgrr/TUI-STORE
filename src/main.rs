@@ -138,9 +138,10 @@ fn run_tui() -> anyhow::Result<()> {
     let provider_priority = tui_cfg.provider_order();
     let mut categories = vec!["All Apps"];
     categories.extend_from_slice(&[
-        "Cloud Tools", "DevOps", "Editors", "File Management",
-        "Media", "Networking", "Productivity", "Security",
-        "System Monitoring", "Text Processing", "Utilities", "Version Control",
+        "AI/ML", "Cloud Tools", "Creative", "Coding", "DevOps", "Editors",
+        "Education", "Entertainment", "File Management", "Finance", "Fun",
+        "Gaming", "Media", "Networking", "Productivity", "Security",
+        "Social", "System Monitoring", "Text Processing", "Utilities", "Version Control",
     ]);
     let detected_providers: Vec<String> = providers::detect_providers(Some(&provider_priority))
         .iter().map(|p| p.name().to_string()).collect();
@@ -1181,7 +1182,12 @@ fn format_rating(rating: f32) -> String {
 }
 
 fn truncate(s: &str, max: usize) -> String {
-    if s.len() <= max { s.to_string() } else { format!("{}…", &s[..max.saturating_sub(1)]) }
+    if s.chars().count() <= max {
+        s.to_string()
+    } else {
+        let end = s.char_indices().nth(max.saturating_sub(1)).map(|(i, _)| i).unwrap_or(0);
+        format!("{}…", &s[..end])
+    }
 }
 
 fn render(f: &mut Frame, state: &TuiState) {
