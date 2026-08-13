@@ -36,8 +36,9 @@ cargo build --release
 | **Config Priority** | `provider_order` in config to prefer certain package managers |
 | **Offline Cache** | Local SQLite catalog — works without network |
 | **Developer CLI** | `tui-store publish` with manifest validation |
-| **Security** | `validate_cmd` + `validate_path` guards; `--dry-run` shows the exact command before anything executes; retry with backoff; configurable timeouts |
+| **Security** | `validate_cmd` + `validate_path` guards; shell-free command execution; `--dry-run` shows the exact command before anything executes; 300s timeout |
 | **Safe Uninstall** | Uninstall runs a derived per-provider uninstall command (or the manifest's `[uninstall]` table) — never the install command |
+| **Cross-Platform** | No `which`/bash dependency: providers are found on PATH (Windows `.cmd` shims included) and commands run without a shell |
 | **Environment Doctor** | `tui-store doctor` reports config/cache paths and probes every provider with its version |
 
 ## Keybindings
@@ -141,7 +142,7 @@ Would install bat via cargo: $ cargo install bat
 
 ```bash
 cargo build --release
-cargo test                       # 33+ tests
+cargo test                       # 68 tests
 cargo clippy --all-targets -- -D warnings
 ```
 

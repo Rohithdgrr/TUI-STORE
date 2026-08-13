@@ -19,7 +19,7 @@ Rich detail view with: name, version, rating, review count, license, author, rep
 - `i` — installs with auto-detected provider
 - `x` — uninstalls
 - `u` — batch update all installed packages
-- Async with live output stream, timeout (300s), automatic retry (3 attempts with backoff)
+- Async with live output stream and a 300s command timeout
 
 ### Provider Support (12)
 
@@ -131,8 +131,8 @@ tui-store help                    # keybinding reference
 
 ## Security
 
-- `validate_cmd` — rejects dangerous characters (`;`, `|`, `$`, backticks, etc.) and long commands
+- `validate_cmd` — rejects shell metacharacters (separators, redirection, globbing, expansion, quotes) and long commands
 - `validate_path` — rejects `..` traversal and `~` expansion
-- Retry with exponential backoff (3 attempts)
-- Configurable timeout (default 300s)
-- Built-in advisory list for known vulnerable packages
+- 300s command timeout
+- `--dry-run` on CLI install/uninstall/update — shows the exact command without executing
+- Built-in advisory list for known vulnerable packages (whole-token matching)

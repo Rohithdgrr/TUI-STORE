@@ -41,7 +41,7 @@ Standalone TUI client with local SQLite cache and provider shims. No remote back
 │  │       Provider Shims              │    │
 │  │  brew │ apt │ pacman │ dnf │ …   │    │
 │  │  Spawns subprocess, pipes output │    │
-│  │  Timeout + retry for reliability │    │
+│  │  Timeout for reliability          │    │
 │  └──────────────────────────────────┘    │
 └──────────────────────────────────────────┘
 ```
@@ -103,11 +103,11 @@ When installing, the first available provider matching the app's `install_comman
 
 ## Security
 
-- `validate_cmd()` — rejects dangerous shell characters (`;`, `|`, `` ` ``, `$`, `\`, `!`, `\n`)
+- `validate_cmd()` — rejects shell metacharacters (separators, redirection, globbing, expansion, quotes)
 - `validate_path()` — rejects `..` traversal and `~` expansion
-- Timeout (300s default) on all provider operations
-- Retry with exponential backoff (3 attempts)
-- Built-in advisory list checked against app names on search and detail
+- Commands are tokenized and executed directly (no shell); provider shims use argument arrays
+- Timeout (300s) on all provider operations
+- Built-in advisory list checked against app names (whole-token match) on search and detail
 
 ## Offline Operation
 

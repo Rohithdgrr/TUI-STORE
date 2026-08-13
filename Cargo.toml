@@ -3,6 +3,12 @@ name = "tui-store"
 version = "0.1.0"
 edition = "2021"
 description = "A keyboard-first marketplace for CLI/TUI apps"
+license = "MIT"
+repository = "https://github.com/Rohithdgrr/TUI-STORE"
+readme = "README.md"
+keywords = ["tui", "cli", "marketplace", "package-manager", "ratatui"]
+categories = ["command-line-utilities", "development-tools"]
+rust-version = "1.70"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -15,4 +21,8 @@ toml = "0.8"
 ureq = "2"
 anyhow = "1"
 dirs = "5"
-thiserror = "1"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -117,6 +117,17 @@ impl Cache {
                 .collect();
             return Ok(apps);
         }
+        // FTS5 treats quotes, *, :, parentheses, and the operators OR/AND/NOT/NEAR
+        // as syntax. Quoting every token as a phrase keeps arbitrary user input
+        // from breaking (or silently emptying) the MATCH expression.
+        let fts_query = query
+            .split_whitespace()
+            .map(|t| format!("\"{}\"", t.replace('"', "")))
+            .collect::<Vec<_>>()
+            .join(" ");
+        if fts_query.trim().is_empty() {
+            return Ok(Vec::new());
+        }
         let mut sql = String::from(
             "SELECT a.* FROM apps a WHERE a.rowid IN (
                 SELECT rowid FROM apps_fts WHERE apps_fts MATCH ?1
@@ -125,12 +136,12 @@ impl Cache {
         let params: Vec<Box<dyn rusqlite::types::ToSql>> = if let Some(cat) = category {
             sql.push_str(" AND a.categories LIKE ?2 ORDER BY a.rating DESC");
             vec![
-                Box::new(query.to_string()) as Box<dyn rusqlite::types::ToSql>,
+                Box::new(fts_query.clone()) as Box<dyn rusqlite::types::ToSql>,
                 Box::new(format!("%{}%", cat)),
             ]
         } else {
             sql.push_str(" ORDER BY a.rating DESC");
-            vec![Box::new(query.to_string())]
+            vec![Box::new(fts_query)]
         };
 
         let mut stmt = self.conn.prepare(&sql)?;
@@ -499,5 +510,18 @@ mod tests {
     fn set_installed_nonexistent_is_noop() {
         let c = test_cache();
         assert!(c.set_installed("ghost", Some("1.0")).is_ok());
+    }
+
+    #[test]
+    fn fts_operator_queries_do_not_error_or_panic() {
+        let c = test_cache();
+        c.upsert_apps(&[test_app("bat", "bat")]).unwrap();
+        // FTS5 reserved-word and metacharacter queries must not error.
+        assert!(c.search("a OR", None).is_ok());
+        assert!(c.search("\"", None).is_ok());
+        assert!(c.search("*", None).is_ok());
+        assert!(c.search("NOT", None).is_ok());
+        // Normal queries still match.
+        assert_eq!(c.search("bat", None).unwrap().len(), 1);
     }
 }

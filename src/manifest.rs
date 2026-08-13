@@ -33,11 +33,31 @@ pub struct ValidatedManifest {
     pub checksum: Option<String>,
 }
 
+/// Categories recognized by the TUI (must match the category list in run_tui).
 const VALID_CATEGORIES: &[&str] = &[
-    "Cloud Tools", "DevOps", "Editors", "File Management",
-    "Media", "Networking", "Productivity", "Security",
+    "AI/ML", "Cloud Tools", "Creative", "Coding", "DevOps", "Editors",
+    "Education", "Entertainment", "File Management", "Finance", "Fun",
+    "Gaming", "Media", "Networking", "Productivity", "Security", "Social",
     "System Monitoring", "Text Processing", "Utilities", "Version Control",
 ];
+
+/// A permissive but real list of common SPDX identifiers accepted by `publish`.
+const SPDX_LICENSES: &[&str] = &[
+    "MIT", "MIT-0", "Apache-2.0", "GPL-2.0", "GPL-2.0-or-later", "GPL-3.0",
+    "GPL-3.0-or-later", "LGPL-2.1", "LGPL-2.1-or-later", "LGPL-3.0",
+    "AGPL-3.0", "AGPL-3.0-or-later", "MPL-2.0", "BSD-2-Clause",
+    "BSD-3-Clause", "ISC", "Unlicense", "CC0-1.0", "Zlib", "BSL-1.0",
+    "0BSD", "WTFPL", "EPL-2.0", "EUPL-1.2", "OFL-1.1", "Artistic-2.0",
+];
+
+/// Best-effort homepage reachability check (HTTP HEAD). Publish works offline;
+/// this is a warning surfaced by the CLI, not a hard failure.
+pub fn check_homepage(url: &str) -> Result<()> {
+    let _resp = ureq::head(url)
+        .timeout(std::time::Duration::from_secs(5))
+        .call()?;
+    Ok(())
+}
 
 pub fn parse(path: &str) -> Result<ValidatedManifest> {
     let content = fs::read_to_string(path)
@@ -118,14 +138,36 @@ fn validate(m: &Manifest) -> Result<()> {
     if m.name.is_empty() {
         anyhow::bail!("name is required");
     }
+    if m.name.len() > 64 {
+        anyhow::bail!("name must be 64 characters or fewer");
+    }
     if !m.name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         anyhow::bail!("name must be lowercase alphanumeric + hyphens");
     }
-    if m.summary.len() > 80 {
-        anyhow::bail!("summary must be 80 characters or fewer");
+    if m.summary.is_empty() {
+        anyhow::bail!("summary is required");
+    }
+    if m.summary.len() > 120 {
+        anyhow::bail!("summary must be 120 characters or fewer");
+    }
+    if let Some(d) = &m.description {
+        if d.len() > 5000 {
+            anyhow::bail!("description must be 5000 characters or fewer");
+        }
     }
     if m.homepage.is_empty() {
         anyhow::bail!("homepage is required");
+    }
+    if m.install.as_ref().map(|i| i.is_empty()).unwrap_or(true) {
+        anyhow::bail!("at least one [install] entry is required");
+    }
+    if let Some(keys) = &m.keywords {
+        if keys.len() > 10 {
+            anyhow::bail!("max 10 keywords allowed");
+        }
+    }
+    if !SPDX_LICENSES.iter().any(|l| l.eq_ignore_ascii_case(&m.license)) {
+        anyhow::bail!("license '{}' is not a recognized SPDX identifier", m.license);
     }
     if let Some(cats) = &m.categories {
         for cat in cats {
@@ -215,5 +257,57 @@ go = "go install github.com/user/demo@latest"
         let v = parse(&path).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(v.app.uninstall_commands.is_empty());
+    }
+
+    #[test]
+    fn manifest_without_install_is_rejected() {
+        let manifest = r#"name = "demo"
+version = "1.0.0"
+summary = "Demo tool"
+homepage = "https://example.com/demo"
+author = "A <a@example.com>"
+license = "MIT"
+"#;
+        let path = write_temp("noinstall", manifest);
+        let res = parse(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn manifest_with_unknown_license_is_rejected() {
+        let manifest = r#"name = "demo"
+version = "1.0.0"
+summary = "Demo tool"
+homepage = "https://example.com/demo"
+author = "A <a@example.com>"
+license = "Not-A-License"
+
+[install]
+cargo = "cargo install demo"
+"#;
+        let path = write_temp("badlicense", manifest);
+        let res = parse(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(res.is_err());
+    }
+
+    #[test]
+    fn manifest_with_invalid_category_is_rejected() {
+        let manifest = r#"name = "demo"
+version = "1.0.0"
+summary = "Demo tool"
+homepage = "https://example.com/demo"
+author = "A <a@example.com>"
+license = "MIT"
+categories = ["Not A Real Category"]
+
+[install]
+cargo = "cargo install demo"
+"#;
+        let path = write_temp("badcat", manifest);
+        let res = parse(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(res.is_err());
     }
 }

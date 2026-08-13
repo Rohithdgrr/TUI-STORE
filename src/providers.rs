@@ -349,7 +349,9 @@ pub fn doctor_report() -> Vec<(&'static str, bool, Option<String>)> {
 
 /// Best-effort version probe with a 5s cap so doctor never hangs on a slow manager.
 fn probe_version(cmd: &str, args: &[&str]) -> Option<String> {
-    let child = Command::new(cmd)
+    let (program, prefix) = resolve_program(cmd);
+    let child = Command::new(&program)
+        .args(&prefix)
         .args(args)
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -368,16 +370,75 @@ fn probe_version(cmd: &str, args: &[&str]) -> Option<String> {
     stdout.lines().next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
+/// Find a command on PATH without depending on the POSIX `which` utility.
+/// On Windows, also tries `.exe`/`.cmd`/`.bat`/`.com` extensions from PATHEXT.
+pub fn find_on_path(cmd: &str) -> Option<std::path::PathBuf> {
+    if cmd.contains('/') || cmd.contains('\\') {
+        let p = std::path::PathBuf::from(cmd);
+        return p.is_file().then_some(p);
+    }
+    let path = std::env::var_os("PATH")?;
+    #[cfg(windows)]
+    {
+        // Windows executables carry an extension. Extensionless files on PATH
+        // (e.g. Git Bash's `npm` shim) can't be spawned by CreateProcess, so only
+        // match .exe/.cmd/.bat/.com — and never the bare name.
+        for dir in std::env::split_paths(&path) {
+            for ext in ["exe", "cmd", "bat", "com"] {
+                let c = dir.join(format!("{}.{}", cmd, ext));
+                if c.is_file() {
+                    return Some(c);
+                }
+            }
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join(cmd);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+}
+
+/// Resolve a command name to something spawnable on this platform.
+///
+/// Returns `(program, prefix_args)`. On Windows, `.cmd`/`.bat` shims (npm,
+/// winget, choco…) must run through `cmd.exe`, because `std::process::Command`
+/// cannot spawn them directly.
+pub fn resolve_program(cmd: &str) -> (String, Vec<String>) {
+    #[cfg(windows)]
+    {
+        if let Some(full) = find_on_path(cmd) {
+            let path = full.to_string_lossy().to_string();
+            let lower = path.to_lowercase();
+            if lower.ends_with(".cmd") || lower.ends_with(".bat") {
+                // Pass the bare command name to cmd.exe: it resolves .cmd/.bat shims
+                // from PATH via PATHEXT natively. Passing an absolute path triggers
+                // cmd's quote-stripping and breaks paths with spaces.
+                return ("cmd".to_string(), vec!["/C".to_string(), cmd.to_string()]);
+            }
+            return (path, vec![]);
+        }
+        (cmd.to_string(), vec![])
+    }
+    #[cfg(not(windows))]
+    {
+        (cmd.to_string(), vec![])
+    }
+}
+
 fn which(cmd: &str) -> bool {
-    Command::new("which")
-        .arg(cmd)
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    find_on_path(cmd).is_some()
 }
 
 fn run(cmd: &str, args: &[&str]) -> Result<()> {
-    let status = Command::new(cmd).args(args).status()?;
+    let (program, prefix) = resolve_program(cmd);
+    let status = Command::new(&program).args(&prefix).args(args).status()?;
     if !status.success() {
         anyhow::bail!("{} failed with exit code {:?}", cmd, status.code());
     }
@@ -422,5 +483,18 @@ mod tests {
         let p = GoProvider;
         let result = p.uninstall("anything");
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn find_on_path_resolves_known_tool() {
+        // cargo must be on PATH while tests build; resolves to a real file.
+        let found = find_on_path("cargo").or_else(|| find_on_path("sh"));
+        assert!(found.is_some(), "expected cargo or sh on PATH");
+        assert!(found.unwrap().is_file());
+    }
+
+    #[test]
+    fn find_on_path_misses_unknown_tool() {
+        assert!(find_on_path("definitely-not-a-real-tool-xyz").is_none());
     }
 }

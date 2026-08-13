@@ -4,9 +4,6 @@ use std::path::PathBuf;
 #[derive(Debug, Deserialize, Default)]
 pub struct Config {
     pub provider_priority: Option<Vec<String>>,
-    #[allow(dead_code)]
-    pub sync_interval_hours: Option<u64>,
-    #[allow(dead_code)]
     pub theme: Option<String>,
 }
 

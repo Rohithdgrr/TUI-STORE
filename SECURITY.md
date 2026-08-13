@@ -8,13 +8,19 @@ TUI Store delegates execution to native package managers (brew, apt, pacman, etc
 
 All user-supplied commands and paths are validated before use:
 
-- **`validate_cmd`** — rejects commands containing dangerous shell characters: `;`, `|`, `` ` ``, `$`, `\`, `!`, `\n`, and commands exceeding 1024 characters
+- **`validate_cmd`** — rejects commands containing shell metacharacters: `;`, `|`, `&`, `$`, backticks, `<`, `>`, `*`, `?`, `!`, `{`, `}`, `(`, `)`, `[`, `]`, `~`, `#`, quotes, and newlines; commands exceeding 4096 bytes are rejected
 - **`validate_path`** — rejects paths containing `..` (directory traversal) or `~` (unexpanded home directory)
 
-## Retry & Timeout
+## Command Execution
 
-- Provider operations timeout after 300 seconds (configurable)
-- Failed operations retry up to 3 times with exponential backoff (1s, 2s, 4s)
+- Validated manifest commands are **tokenized and executed directly** (no shell), so shell metacharacters can never be interpreted
+- On Windows, `.cmd`/`.bat` shims (npm, winget, choco) run through `cmd.exe`
+- Provider shims invoke package managers with explicit argument arrays, never concatenated shell strings
+
+## Timeout & Retry
+
+- Provider operations timeout after 300 seconds
+- Retries with exponential backoff (1s, 2s, 4s, 3 attempts) apply to README fetching only
 
 ## Built-in Security Advisory Scanner
 
@@ -28,9 +34,9 @@ TUI Store ships with a built-in list of known vulnerable packages:
 
 ## Manifest Integrity
 
-- Developers include `checksum` and `gpg_key` fields in manifests (optional)
-- The "Verified" badge requires a valid signature matching a trusted developer account
-- CI validates checksum format on publish
+- Manifests are validated locally by `tui-store publish` (schema, SPDX license, categories, limits)
+- Commands must not contain shell metacharacters and run without a shell
+- Signature/checksum verification is not implemented yet — see the roadmap
 
 ## Reporting Vulnerabilities
 

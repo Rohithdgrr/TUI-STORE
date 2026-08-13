@@ -73,7 +73,7 @@ fn run_cli(cmd: Commands) -> anyhow::Result<()> {
                     println!("{} {} via {}: $ {}", if dry_run { "Would install" } else { "Installing" }, app.name, p.name(), cmd);
                     if dry_run { return Ok(()); }
                     run_shell(cmd)?;
-                    cache.set_installed(&app.id, Some("latest"))?;
+                    cache.set_installed(&app.id, Some(&app.version))?;
                     let _ = cache.record_version(&app.id, &app.version);
                     println!("✓ {} installed", app.name);
                     return Ok(());
@@ -98,6 +98,10 @@ fn run_cli(cmd: Commands) -> anyhow::Result<()> {
             // fall back to the provider shim, which reports a helpful message.
             for p in providers::detect_providers(Some(&order)) {
                 if let Some(cmd) = app.install_commands.get(p.name()) {
+                    if p.name() == "go" {
+                        println!("✗ go install has no CLI uninstall — remove the binary from $GOPATH/bin manually");
+                        return Ok(());
+                    }
                     if let Some(pkg) = models::derive_package_name(cmd) {
                         if dry_run {
                             println!("Would uninstall {} via {} (package: {})", app.name, p.name(), pkg);
@@ -113,8 +117,13 @@ fn run_cli(cmd: Commands) -> anyhow::Result<()> {
             anyhow::bail!("no compatible package manager");
         }
         Commands::Update { all, name, dry_run } => {
+            if !all && name.is_none() {
+                anyhow::bail!("update requires an app name or --all");
+            }
             let providers = providers::detect_providers(Some(&order));
             if all {
+                let mut ok = 0;
+                let mut failed = 0;
                 for app in cache.get_installed()? {
                     let mut done = false;
                     for p in &providers {
@@ -123,16 +132,22 @@ fn run_cli(cmd: Commands) -> anyhow::Result<()> {
                             if dry_run {
                                 println!("Would update {} via {} (package: {})", app.name, p.name(), pkg);
                             } else {
-                                print!("Updating {}... ", app.name);
-                                println!("{}", if p.update(pkg).is_ok() { "✓" } else { "✗" });
+                                match p.update(pkg) {
+                                    Ok(()) => { println!("✓ {} updated", app.name); ok += 1; }
+                                    Err(e) => { println!("✗ {} update failed: {}", app.name, e); failed += 1; }
+                                }
                             }
                             done = true;
                             break;
                         }
                     }
                     if !done && !dry_run {
-                        println!("{}: no compatible provider", app.name);
+                        println!("✗ {}: no compatible provider", app.name);
+                        failed += 1;
                     }
+                }
+                if !dry_run {
+                    println!("{} updated, {} failed", ok, failed);
                 }
             } else if let Some(n) = name {
                 let app = cache.get_app(&n)?;
@@ -142,8 +157,11 @@ fn run_cli(cmd: Commands) -> anyhow::Result<()> {
                         let pkg = models::derive_package_name(cmd).unwrap_or(&n);
                         if dry_run {
                             println!("Would update {} via {} (package: {})", n, p.name(), pkg);
-                        } else if p.update(pkg).is_ok() {
-                            println!("✓ {}", n);
+                        } else {
+                            match p.update(pkg) {
+                                Ok(()) => println!("✓ {}", n),
+                                Err(e) => println!("✗ failed to update {}: {}", n, e),
+                            }
                         }
                         done = true;
                         break;
@@ -155,9 +173,9 @@ fn run_cli(cmd: Commands) -> anyhow::Result<()> {
                             println!("Would update {} via {}", n, p.name());
                             return Ok(());
                         }
-                        if p.update(&n).is_ok() {
-                            println!("✓ {}", n);
-                            return Ok(());
+                        match p.update(&n) {
+                            Ok(()) => { println!("✓ {}", n); return Ok(()); }
+                            Err(e) => println!("✗ failed to update {}: {}", n, e),
                         }
                     }
                 }
@@ -166,7 +184,12 @@ fn run_cli(cmd: Commands) -> anyhow::Result<()> {
         Commands::ListInstalled => { for app in cache.get_installed()? { println!("{}", app.name); } }
         Commands::Publish { path } => {
             validate_path(&path).map_err(|e| anyhow::anyhow!("{}", e))?;
-            let v = manifest::parse(&path)?; println!("✓ {} v{}", v.app.name, v.version);
+            let v = manifest::parse(&path)?;
+            // Best-effort reachability check — warn only, so publishing works offline.
+            if let Err(e) = manifest::check_homepage(&v.app.homepage) {
+                eprintln!("⚠ homepage not reachable: {}", e);
+            }
+            println!("✓ {} v{}", v.app.name, v.version);
         }
         Commands::Init { name } => {
             if name.contains('/') || name.contains('\\') || name.contains("..") {
@@ -175,7 +198,18 @@ fn run_cli(cmd: Commands) -> anyhow::Result<()> {
             let f = format!("{}.toml", name); std::fs::write(&f, manifest::generate_template(&name))?; println!("✓ Created {}", f);
         }
 
-        Commands::Sync => { cache.upsert_apps(&data::seed_apps())?; println!("✓ {} apps", cache.app_count()?); }
+        Commands::Sync => {
+            // upsert replaces every app row (installed defaults to 0), so preserve
+            // installed state — and the real version — across a CLI sync.
+            let installed_ids: Vec<String> = cache.get_installed()?.into_iter().map(|a| a.id).collect();
+            cache.upsert_apps(&data::seed_apps())?;
+            for id in &installed_ids {
+                if let Ok(Some(a)) = cache.get_app(id) {
+                    let _ = cache.set_installed(id, Some(&a.version));
+                }
+            }
+            println!("✓ {} apps", cache.app_count()?);
+        }
         Commands::Doctor => {
             println!("tui-store doctor");
             println!();
@@ -205,8 +239,15 @@ fn run_cli(cmd: Commands) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Run a validated manifest command without a shell: the command is tokenized
+/// and executed directly, so no shell metacharacter can ever be interpreted.
 fn run_shell(cmd: &str) -> anyhow::Result<()> {
-    let status = Command::new("bash").args(["-c", cmd]).status()?;
+    let tokens: Vec<&str> = cmd.split_whitespace().collect();
+    if tokens.is_empty() {
+        anyhow::bail!("empty command");
+    }
+    let (program, prefix) = providers::resolve_program(tokens[0]);
+    let status = Command::new(&program).args(&prefix).args(&tokens[1..]).status()?;
     if !status.success() {
         anyhow::bail!("command failed with exit code {:?}: {}", status.code(), cmd);
     }
@@ -214,7 +255,7 @@ fn run_shell(cmd: &str) -> anyhow::Result<()> {
 }
 
 fn run_tui() -> anyhow::Result<()> {
-    use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode};
+    use crossterm::event::{self, Event, KeyCode};
     use crossterm::execute;
     use crossterm::terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen};
     use ratatui::backend::CrosstermBackend;
@@ -223,7 +264,7 @@ fn run_tui() -> anyhow::Result<()> {
     let cache = Cache::open()?;
     enable_raw_mode()?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
+    execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
     terminal.clear()?;
@@ -232,7 +273,11 @@ fn run_tui() -> anyhow::Result<()> {
         .into_iter().map(|a| a.id).collect();
     cache.upsert_apps(&data::seed_apps())?;
     for id in &installed_ids {
-        let _ = cache.set_installed(id, Some("latest"));
+        // upsert resets installed flags; restore them with the real version.
+        if let Ok(Some(a)) = cache.get_app(id) {
+            let v = a.version.clone();
+            let _ = cache.set_installed(id, Some(&v));
+        }
     }
 
     let installed = cache.get_installed().unwrap_or_default();
@@ -807,7 +852,15 @@ fn run_tui() -> anyhow::Result<()> {
                             };
                             if let Some(a) = app {
                                 if let Some(url) = a.screenshots.first() {
+                                    // Suspend the TUI so chafa/kitty can draw to the
+                                    // real terminal without corrupting the frame.
+                                    if let Err(e) = suspend_tui(&mut terminal) {
+                                        state.status = format!("✗ {}", e);
+                                    }
                                     show_screenshot(url);
+                                    if let Err(e) = resume_tui(&mut terminal) {
+                                        state.status = format!("✗ {}", e);
+                                    }
                                 }
                             }
                         }
@@ -864,7 +917,7 @@ fn run_tui() -> anyhow::Result<()> {
     }
 
     disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, DisableMouseCapture)?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
     Ok(())
 }
@@ -1022,8 +1075,9 @@ impl TuiState {
                 if let Some(ref id) = self.pending_app_id.clone() {
                     let aname = self.results.iter().find(|a| a.id == *id).map(|a| a.name.clone()).unwrap_or_default();
                     if self.pending_is_install && ok {
-                        let _ = cache.set_installed(id, Some("latest"));
                         let a = self.results.iter().find(|a| a.id == *id).cloned();
+                        let version = a.as_ref().map(|a| a.version.clone()).unwrap_or_else(|| "unknown".to_string());
+                        let _ = cache.set_installed(id, Some(&version));
                         if let Some(ref a) = a {
                             let _ = cache.record_version(id, &a.version);
                             if !self.installed.iter().any(|x| x.id == a.id) { self.installed.push(a.clone()); }
@@ -1059,9 +1113,23 @@ impl TuiState {
         let (tx, rx) = mpsc::channel();
         self.output_rx = Some(rx);
         let label = label.to_string();
-        let cmd = cmd.to_string();
+        // No shell: tokenize the validated command and spawn it directly.
+        // stdin is nulled so interactive prompts (e.g. sudo) can't hang the TUI.
+        let tokens: Vec<String> = cmd.split_whitespace().map(String::from).collect();
         thread::spawn(move || {
-            match Command::new("bash").args(["-c", &cmd]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
+            if tokens.is_empty() {
+                let _ = tx.send("✗ empty command".to_string());
+                let _ = tx.send(format!("__DONE__:false:{}", label));
+                return;
+            }
+            let (program, prefix) = providers::resolve_program(&tokens[0]);
+            match Command::new(&program)
+                .args(&prefix)
+                .args(&tokens[1..])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn() {
                 Ok(mut child) => {
                     let child_id = child.id();
                     let killer_tx = tx.clone();
@@ -1161,6 +1229,9 @@ impl TuiState {
     fn poll_readme(&mut self) {
         let rx = match &self.readme_rx { Some(rx) => rx, None => return };
         for (id, text) in rx.try_iter() {
+            if self.readme_cache.len() >= README_CACHE_LIMIT {
+                self.readme_cache.clear();
+            }
             self.readme_cache.insert(id, text);
         }
     }
@@ -1174,35 +1245,31 @@ impl TuiState {
         let (tx, rx) = mpsc::channel();
         self.output_rx = Some(rx);
         thread::spawn(move || {
+            let mut ok = 0;
+            let mut failed = 0;
             for app in apps {
+                let mut done = false;
+                // Run the provider's real update command (e.g. `cargo install --force`,
+                // `brew upgrade`) rather than re-running the install command.
                 for p in providers::detect_providers(Some(&priority)) {
                     if let Some(cmd) = app.install_commands.get(p.name()) {
-                        if validate_cmd(cmd).is_err() {
-                            let _ = tx.send(format!("✗ {} update rejected by security validator", app.name));
-                            break;
-                        }
+                        let pkg = models::derive_package_name(cmd).unwrap_or(&app.name);
                         let _ = tx.send(format!("$ {} update via {}", app.name, p.name()));
-                        match Command::new("bash").args(["-c", cmd]).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn() {
-                            Ok(mut child) => {
-                                let cid = child.id();
-                                let _ktx = tx.clone();
-                                thread::spawn(move || { thread::sleep(CMD_TIMEOUT); let _ = _ktx.send("__TIMEOUT__".to_string()); #[cfg(windows)] { let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &cid.to_string()]).status(); } });
-
-                                if let Some(out) = child.stdout.take() {
-                                    for line in BufReader::new(out).lines().map_while(Result::ok) { let _ = tx.send(line); }
-                                }
-                                if let Some(err) = child.stderr.take() {
-                                    for line in BufReader::new(err).lines().map_while(Result::ok) { let _ = tx.send(line); }
-                                }
-                                let _ = child.wait();
-                            }
-                            Err(e) => { let _ = tx.send(format!("✗ spawn failed: {}", e)); }
+                        match p.update(pkg) {
+                            Ok(()) => { let _ = tx.send(format!("✓ {} updated", app.name)); ok += 1; }
+                            Err(e) => { let _ = tx.send(format!("✗ {} update failed: {}", app.name, e)); failed += 1; }
                         }
+                        done = true;
                         break;
                     }
                 }
+                if !done {
+                    let _ = tx.send(format!("✗ {}: no compatible provider", app.name));
+                    failed += 1;
+                }
             }
-            let _ = tx.send("__DONE__:true:all apps updated".to_string());
+            let label = format!("{} updated, {} failed", ok, failed);
+            let _ = tx.send(format!("__DONE__:{}:{}", failed == 0, label));
         });
         self.mode = Mode::Progress;
     }
@@ -1250,9 +1317,37 @@ impl TuiState {
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_SEARCH_LEN: usize = 200;
+const README_CACHE_LIMIT: usize = 50;
+
+type AppTerminal = ratatui::Terminal<ratatui::backend::CrosstermBackend<io::Stdout>>;
+
+/// Leave raw mode + alternate screen so external programs (screenshots, editors)
+/// can use the real terminal.
+fn suspend_tui(terminal: &mut AppTerminal) -> anyhow::Result<()> {
+    use crossterm::execute;
+    use crossterm::terminal::{disable_raw_mode, LeaveAlternateScreen};
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    Ok(())
+}
+
+/// Re-enter alternate screen + raw mode and repaint.
+fn resume_tui(terminal: &mut AppTerminal) -> anyhow::Result<()> {
+    use crossterm::execute;
+    use crossterm::terminal::{enable_raw_mode, EnterAlternateScreen};
+    execute!(terminal.backend_mut(), EnterAlternateScreen)?;
+    enable_raw_mode()?;
+    terminal.clear()?;
+    Ok(())
+}
 
 fn validate_cmd(cmd: &str) -> Result<(), String> {
-    let dangerous = [';', '|', '&', '$', '`', '\n', '\r'];
+    // Reject everything that could change what a command does in a shell:
+    // separators, redirection, globbing, grouping, expansion, history, quotes.
+    let dangerous = [
+        ';', '|', '&', '$', '`', '<', '>', '*', '?', '!', '{', '}', '(', ')',
+        '[', ']', '~', '#', '\'', '"', '\n', '\r',
+    ];
     if cmd.len() > 4096 { return Err("command too long".into()); }
     if cmd.chars().any(|c| dangerous.contains(&c)) {
         return Err("command contains shell metacharacters".into());
@@ -1269,7 +1364,12 @@ fn validate_path(path: &str) -> Result<(), String> {
 }
 
 fn has_advisory(name: &str) -> bool {
-    models::known_advisories().iter().any(|a| name.to_lowercase().contains(&a.package.to_lowercase()))
+    // Whole-token match so e.g. the `curl` advisory doesn't flag `curlie`.
+    let tokens: std::collections::HashSet<&str> = name
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    models::known_advisories().iter().any(|a| tokens.contains(a.package.as_str()))
 }
 
 fn show_screenshot(url: &str) {
@@ -2770,6 +2870,25 @@ mod tests {
         assert!(validate_cmd("brew install bat").is_ok());
         assert!(validate_cmd("cargo install ripgrep").is_ok());
         assert!(validate_cmd("npm install -g tldr").is_ok());
+        assert!(validate_cmd("sudo apt-get install -y htop").is_ok());
+    }
+
+    #[test]
+    fn validate_cmd_rejects_redirection_and_globbing() {
+        assert!(validate_cmd("brew install foo > ~/.bashrc").is_err());
+        assert!(validate_cmd("brew install foo < /etc/passwd").is_err());
+        assert!(validate_cmd("cargo install foo*").is_err());
+        assert!(validate_cmd("echo foo?bar").is_err());
+        assert!(validate_cmd("echo ${HOME}").is_err());
+        assert!(validate_cmd("echo (foo)").is_err());
+    }
+
+    #[test]
+    fn advisory_matches_whole_tokens_only() {
+        assert!(has_advisory("curl"));
+        assert!(!has_advisory("curlie"));
+        assert!(!has_advisory("curlX"));
+        assert!(!has_advisory("Log4Shell-theme"));
     }
 
     #[test]

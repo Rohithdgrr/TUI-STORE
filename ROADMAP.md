@@ -2,7 +2,7 @@
 
 ## Current Status
 
-**MVP complete.** 12 providers, full-text search, install/update/uninstall, favorites, history, security scanner, version rollback, terminal screenshot support, async install with retry/timeout, config system, and CLI mode.
+**MVP complete.** 12 providers, full-text search, install/update/uninstall, favorites, history, security scanner, version rollback, terminal screenshot support, async install with timeout, config system, and CLI mode.
 
 ## Completed
 
@@ -21,9 +21,8 @@
 ### Install / Update / Uninstall
 - [x] Async install with live output streaming
 - [x] Auto-detected package manager
-- [x] Timeout (configurable, default 300s)
-- [x] Retry with exponential backoff (3 attempts)
-- [x] Batch update all installed packages
+- [x] Timeout (300s)
+- [x] Batch update all installed packages (real update commands via provider shims)
 - [x] Uninstall from detail and installed views
 - [x] Status tracking (installed vs available)
 
@@ -54,13 +53,15 @@
 
 ### Security
 - [x] built-in advisory list (10 known vulnerabilities)
-- [x] ⚠ badges in search results
+- [x] ⚠ badges in search results (whole-token matching)
 - [x] Red advisory banner in detail view
-- [x] `validate_cmd` — dangerous character rejection
+- [x] `validate_cmd` — rejects separators, redirection, globbing, expansion, quotes
 - [x] `validate_path` — traversal/tilde rejection
 - [x] Input length limits
 - [x] `--dry-run` — prints the exact command without executing
 - [x] SQLite WAL mode + busy timeout for concurrent writes
+- [x] Shell-free execution: validated commands are tokenized and spawned directly
+- [x] Cross-platform provider detection (no `which` dependency; Windows `.cmd` shims)
 
 ### Install / Uninstall correctness
 - [x] Uninstall uses the *uninstall* command (derived per provider, or explicit `[uninstall]` in manifests)
@@ -89,7 +90,7 @@
 
 ## In Progress
 
-- [ ] Terminal screenshot rendering via chafa/kitty/URL fallback
+- [x] Terminal screenshot rendering via chafa/kitty/URL fallback (TUI suspends while drawing)
 - [ ] Expand built-in advisory database or integrate OSV.dev API
 
 ## Planned
