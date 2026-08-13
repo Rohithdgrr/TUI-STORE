@@ -18,6 +18,8 @@ pub struct App {
     pub review_count: u32,
     pub verified: bool,
     pub install_commands: HashMap<String, String>,
+    #[serde(default)]
+    pub uninstall_commands: HashMap<String, String>,
     pub icon_url: Option<String>,
     pub screenshots: Vec<String>,
     pub version: String,
@@ -75,6 +77,59 @@ pub struct SecurityAdvisory {
     pub affected_versions: &'static str,
 }
 
+/// Derive a sensible uninstall command for a provider from its install command.
+///
+/// The manifest spec says uninstall commands are optional and "the store derives
+/// the uninstall command from the install command" when absent. This is that
+/// derivation. Providers without a CLI uninstall (e.g. `go install`) return `None`.
+pub fn derive_uninstall_command(provider: &str, install_cmd: &str) -> Option<String> {
+    let mut parts: Vec<&str> = install_cmd.split_whitespace().collect();
+    if parts.is_empty() {
+        return None;
+    }
+    match provider {
+        // `go install` has no CLI uninstall — the binary lives in $GOPATH/bin.
+        "go" => None,
+        "brew" | "cargo" | "snap" | "winget" => {
+            let idx = parts.iter().position(|t| *t == "install")?;
+            parts[idx] = "uninstall";
+            Some(parts.join(" "))
+        }
+        // npm uninstall keeps flags like -g; no -y flag exists for npm.
+        "npm" => {
+            let idx = parts.iter().position(|t| *t == "install")?;
+            parts[idx] = "uninstall";
+            Some(parts.join(" "))
+        }
+        // Non-interactive flags so uninstalls never hang on a prompt.
+        "choco" | "pip" | "flatpak" | "apt" | "dnf" => {
+            let idx = parts.iter().position(|t| *t == "install")?;
+            parts[idx] = if provider == "apt" || provider == "dnf" { "remove" } else { "uninstall" };
+            if !parts.contains(&"-y") {
+                parts.insert(idx + 1, "-y");
+            }
+            Some(parts.join(" "))
+        }
+        "pacman" => {
+            let idx = parts.iter().position(|t| *t == "-S")?;
+            parts[idx] = "-R";
+            if !parts.contains(&"--noconfirm") {
+                parts.insert(idx + 1, "--noconfirm");
+            }
+            Some(parts.join(" "))
+        }
+        _ => None,
+    }
+}
+
+/// Extract the package name a provider operates on from its install command.
+///
+/// The package is the final whitespace-separated token, e.g. `brew install bat`
+/// -> `bat`, `go install github.com/user/tool@latest` -> `github.com/user/tool@latest`.
+pub fn derive_package_name(install_cmd: &str) -> Option<&str> {
+    install_cmd.split_whitespace().last().filter(|t| !t.is_empty())
+}
+
 /// Built-in known advisories. In production, replace with OSV.dev / GHSA API query.
 pub fn known_advisories() -> Vec<SecurityAdvisory> {
     fn adv(pkg: &str, adv: &str, sev: &'static str, ver: &'static str) -> SecurityAdvisory {
@@ -105,8 +160,8 @@ mod tests {
             repository: None, author: "tester".into(), license: "MIT".into(),
             categories: vec!["Utilities".into()], keywords: vec![],
             platforms: vec!["linux".into()], rating: 4.5, review_count: 10,
-            verified: false, install_commands: HashMap::new(), icon_url: None,
-            screenshots: vec![], version: "1.0.0".into(),
+            verified: false, install_commands: HashMap::new(), uninstall_commands: HashMap::new(),
+            icon_url: None, screenshots: vec![], version: "1.0.0".into(),
         }
     }
 
@@ -141,6 +196,35 @@ mod tests {
         let mut a = sample_app();
         a.install_commands = cmds;
         assert_eq!(a.install_commands.get("brew").unwrap(), "brew install test");
+    }
+
+    #[test]
+    fn derive_uninstall_brew() {
+        assert_eq!(derive_uninstall_command("brew", "brew install bat").unwrap(), "brew uninstall bat");
+        assert_eq!(derive_uninstall_command("cargo", "cargo install ripgrep").unwrap(), "cargo uninstall ripgrep");
+        assert_eq!(derive_uninstall_command("npm", "npm install -g tldr").unwrap(), "npm uninstall -g tldr");
+    }
+
+    #[test]
+    fn derive_uninstall_keeps_sudo_and_adds_y() {
+        assert_eq!(derive_uninstall_command("apt", "sudo apt-get install -y bat").unwrap(), "sudo apt-get remove -y bat");
+        assert_eq!(derive_uninstall_command("apt", "apt-get install bat").unwrap(), "apt-get remove -y bat");
+        assert_eq!(derive_uninstall_command("pip", "pip install cheat").unwrap(), "pip uninstall -y cheat");
+        assert_eq!(derive_uninstall_command("choco", "choco install -y foo").unwrap(), "choco uninstall -y foo");
+    }
+
+    #[test]
+    fn derive_uninstall_pacman_go() {
+        assert_eq!(derive_uninstall_command("pacman", "sudo pacman -S fzf").unwrap(), "sudo pacman -R --noconfirm fzf");
+        assert_eq!(derive_uninstall_command("go", "go install github.com/user/tool@latest"), None);
+    }
+
+    #[test]
+    fn derive_package_name_last_token() {
+        assert_eq!(derive_package_name("brew install bat"), Some("bat"));
+        assert_eq!(derive_package_name("npm install -g tldr"), Some("tldr"));
+        assert_eq!(derive_package_name("go install github.com/user/tool@latest"), Some("github.com/user/tool@latest"));
+        assert_eq!(derive_package_name(""), None);
     }
 
     #[test]

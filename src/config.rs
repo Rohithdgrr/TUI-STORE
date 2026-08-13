@@ -31,7 +31,7 @@ impl Config {
     }
 }
 
-fn config_path() -> PathBuf {
+pub fn config_path() -> PathBuf {
     let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
     let dir = base.join("tui-store");
     let _ = std::fs::create_dir_all(&dir);

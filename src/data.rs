@@ -1,4 +1,4 @@
-use crate::models::App;
+use crate::models::{derive_uninstall_command, App};
 use std::collections::HashMap;
 
 pub fn seed_apps() -> Vec<App> {
@@ -760,12 +760,16 @@ pub fn seed_apps() -> Vec<App> {
     ]
 }
 
+#[allow(clippy::too_many_arguments)]
 fn app(name: &str, summary: &str, author: &str, license: &str,
        categories: &[&str], platforms: &[&str],
        installs: &[(&str, &str)], rating: f32, review_count: u32,
        verified: bool, homepage: &str, version: &str) -> App {
     let install_commands: HashMap<String, String> = installs.iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let uninstall_commands: HashMap<String, String> = installs.iter()
+        .filter_map(|(k, v)| derive_uninstall_command(k, v).map(|u| (k.to_string(), u)))
         .collect();
     let description = format!("{} is a {}. It is written by {} and licensed under {}. \
         It has received {} ratings with an average of {:.1} stars.",
@@ -786,8 +790,54 @@ fn app(name: &str, summary: &str, author: &str, license: &str,
         review_count,
         verified,
         install_commands,
+        uninstall_commands,
         icon_url: None,
         screenshots: vec![],
         version: version.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test: uninstalling must never run the install command.
+    #[test]
+    fn every_app_uninstall_differs_from_install() {
+        for app in seed_apps() {
+            for (provider, install_cmd) in &app.install_commands {
+                if let Some(uninstall_cmd) = app.uninstall_commands.get(provider) {
+                    assert_ne!(
+                        install_cmd, uninstall_cmd,
+                        "{}: uninstall command must not reuse the install command",
+                        app.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn go_apps_have_no_uninstall_command() {
+        for app in seed_apps() {
+            if app.install_commands.contains_key("go") {
+                assert!(
+                    !app.uninstall_commands.contains_key("go"),
+                    "{}: go install has no CLI uninstall",
+                    app.name
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn seed_uninstall_commands_are_derived_correctly() {
+        let apps = seed_apps();
+        let bat = apps.iter().find(|a| a.id == "bat").unwrap();
+        assert_eq!(bat.uninstall_commands.get("cargo").unwrap(), "cargo uninstall bat");
+        assert_eq!(bat.uninstall_commands.get("brew").unwrap(), "brew uninstall bat");
+        assert_eq!(bat.uninstall_commands.get("apt").unwrap(), "apt-get remove -y bat");
+        let tldr = apps.iter().find(|a| a.id == "tldr").unwrap();
+        assert_eq!(tldr.uninstall_commands.get("npm").unwrap(), "npm uninstall -g tldr");
     }
 }

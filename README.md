@@ -36,7 +36,9 @@ cargo build --release
 | **Config Priority** | `provider_order` in config to prefer certain package managers |
 | **Offline Cache** | Local SQLite catalog — works without network |
 | **Developer CLI** | `tui-store publish` with manifest validation |
-| **Security** | `validate_cmd` + `validate_path` guards; retry with backoff; configurable timeouts |
+| **Security** | `validate_cmd` + `validate_path` guards; `--dry-run` shows the exact command before anything executes; retry with backoff; configurable timeouts |
+| **Safe Uninstall** | Uninstall runs a derived per-provider uninstall command (or the manifest's `[uninstall]` table) — never the install command |
+| **Environment Doctor** | `tui-store doctor` reports config/cache paths and probes every provider with its version |
 
 ## Keybindings
 
@@ -112,19 +114,27 @@ No remote backend yet — the current version is a standalone TUI client with lo
 
 ## CLI Mode
 
-Every TUI action has a CLI equivalent:
+Every TUI action has a CLI equivalent. Install/uninstall/update accept `--dry-run`, which prints the exact command that would run without executing it:
 
 ```bash
 tui-store search <query>        # search the catalog
 tui-store install <name>        # install by app id
+tui-store install <name> --dry-run   # show the exact command, run nothing
 tui-store uninstall <name>      # uninstall
+tui-store uninstall <name> --dry-run # show the uninstall command, run nothing
 tui-store update <name>         # update single app
 tui-store update --all          # update all installed
 tui-store list-installed        # show installed apps
 tui-store publish <path>        # publish a manifest
 tui-store init <name>           # scaffold a manifest
 tui-store sync                  # sync catalog data
+tui-store doctor                # diagnose config, cache, and providers
 tui-store help                  # keybinding reference
+```
+
+```bash
+$ tui-store install bat --dry-run
+Would install bat via cargo: $ cargo install bat
 ```
 
 ## Building

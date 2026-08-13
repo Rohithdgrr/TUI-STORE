@@ -1,19 +1,23 @@
 use anyhow::Result;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 pub trait Provider {
     fn name(&self) -> &str;
     fn available(&self) -> bool;
+    // Install/list currently run through manifest command strings in the TUI/CLI,
+    // but the shims stay for scripted/package-name driven flows.
+    #[allow(dead_code)]
     fn install(&self, pkg: &str) -> Result<()>;
     fn uninstall(&self, pkg: &str) -> Result<()>;
     fn update(&self, pkg: &str) -> Result<()>;
+    #[allow(dead_code)]
     fn list_installed(&self) -> Result<Vec<String>>;
 }
 
 pub struct BrewProvider;
 
 impl Provider for BrewProvider {
-    fn name(&self) -> &str { "homebrew" }
+    fn name(&self) -> &str { "brew" }
 
     fn available(&self) -> bool {
         which("brew")
@@ -314,6 +318,54 @@ pub fn detect_providers(priority: Option<&[String]>) -> Vec<Box<dyn Provider>> {
         });
     }
     available
+}
+
+/// Probe every known provider and report availability plus a short version line.
+/// Used by `tui-store doctor`.
+pub fn doctor_report() -> Vec<(&'static str, bool, Option<String>)> {
+    let probes: &[(&str, &[&str])] = &[
+        ("brew", &["--version"]),
+        ("apt-get", &["--version"]),
+        ("pacman", &["--version"]),
+        ("dnf", &["--version"]),
+        ("snap", &["--version"]),
+        ("flatpak", &["--version"]),
+        ("cargo", &["--version"]),
+        ("pip3", &["--version"]),
+        ("npm", &["--version"]),
+        ("go", &["version"]),
+        ("winget", &["--version"]),
+        ("choco", &["--version"]),
+    ];
+    probes
+        .iter()
+        .map(|(cmd, args)| {
+            let available = which(cmd);
+            let version = if available { probe_version(cmd, args) } else { None };
+            (*cmd, available, version)
+        })
+        .collect()
+}
+
+/// Best-effort version probe with a 5s cap so doctor never hangs on a slow manager.
+fn probe_version(cmd: &str, args: &[&str]) -> Option<String> {
+    let child = Command::new(cmd)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let cid = child.id();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(5));
+        #[cfg(windows)]
+        { let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &cid.to_string()]).status(); }
+        #[cfg(not(windows))]
+        { let _ = Command::new("kill").args(["-9", &cid.to_string()]).status(); }
+    });
+    let out = child.wait_with_output().ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    stdout.lines().next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
 fn which(cmd: &str) -> bool {

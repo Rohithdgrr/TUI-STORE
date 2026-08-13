@@ -32,13 +32,18 @@ struct Cli {
 enum Commands {
     Tui,
     Search { query: String, #[arg(short, long)] category: Option<String> },
-    Install { name: String },
-    Uninstall { name: String },
-    Update { #[arg(long)] all: bool, name: Option<String> },
+    /// Install an app — shows the exact command that will run
+    Install { name: String, #[arg(long)] dry_run: bool },
+    /// Uninstall an app — shows the exact command that will run
+    Uninstall { name: String, #[arg(long)] dry_run: bool },
+    /// Update one app or all installed apps
+    Update { #[arg(long)] all: bool, name: Option<String>, #[arg(long)] dry_run: bool },
     ListInstalled,
     Publish { path: String },
     Init { name: String },
     Sync,
+    /// Diagnose your environment: config, cache, and detected providers
+    Doctor,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -60,12 +65,14 @@ fn run_cli(cmd: Commands) -> anyhow::Result<()> {
                 println!("{}  {}  {}  {}", app.name, format_rating(app.rating), app.summary, app.license);
             }
         }
-        Commands::Install { name } => {
+        Commands::Install { name, dry_run } => {
             let app = cache.get_app(&name)?.ok_or_else(|| anyhow::anyhow!("'{}' not found", name))?;
             for p in providers::detect_providers(Some(&order)) {
                 if let Some(cmd) = app.install_commands.get(p.name()) {
-                    println!("Installing {} via {}...", app.name, p.name());
-                    p.install(&cmd)?;
+                    validate_cmd(cmd).map_err(|e| anyhow::anyhow!("{}: command rejected: {}", app.name, e))?;
+                    println!("{} {} via {}: $ {}", if dry_run { "Would install" } else { "Installing" }, app.name, p.name(), cmd);
+                    if dry_run { return Ok(()); }
+                    run_shell(cmd)?;
                     cache.set_installed(&app.id, Some("latest"))?;
                     let _ = cache.record_version(&app.id, &app.version);
                     println!("✓ {} installed", app.name);
@@ -74,22 +81,86 @@ fn run_cli(cmd: Commands) -> anyhow::Result<()> {
             }
             anyhow::bail!("no compatible package manager");
         }
-        Commands::Uninstall { name } => {
+        Commands::Uninstall { name, dry_run } => {
+            let app = cache.get_app(&name)?.ok_or_else(|| anyhow::anyhow!("'{}' not found", name))?;
             for p in providers::detect_providers(Some(&order)) {
-                if p.list_installed()?.iter().any(|i| i == &name) {
-                    p.uninstall(&name)?; cache.set_uninstalled(&name)?;
-                    println!("✓ {} uninstalled", name); return Ok(());
+                if let Some(cmd) = app.uninstall_commands.get(p.name()) {
+                    validate_cmd(cmd).map_err(|e| anyhow::anyhow!("{}: command rejected: {}", app.name, e))?;
+                    println!("{} {} via {}: $ {}", if dry_run { "Would uninstall" } else { "Uninstalling" }, app.name, p.name(), cmd);
+                    if dry_run { return Ok(()); }
+                    run_shell(cmd)?;
+                    cache.set_uninstalled(&name)?;
+                    println!("✓ {} uninstalled", app.name);
+                    return Ok(());
                 }
             }
-            println!("'{}' not found", name);
-        }
-        Commands::Update { all, name } => {
+            // No uninstall command recorded (e.g. `go install` apps have none) —
+            // fall back to the provider shim, which reports a helpful message.
             for p in providers::detect_providers(Some(&order)) {
-                if all { for app in cache.get_installed()? {
-                if app.install_commands.contains_key(p.name()) {
-                        print!("Updating {}... ", app.name); println!("{}", if p.update(&app.name).is_ok() { "✓" } else { "✗" }); break;
+                if let Some(cmd) = app.install_commands.get(p.name()) {
+                    if let Some(pkg) = models::derive_package_name(cmd) {
+                        if dry_run {
+                            println!("Would uninstall {} via {} (package: {})", app.name, p.name(), pkg);
+                            return Ok(());
+                        }
+                        p.uninstall(pkg)?;
+                        cache.set_uninstalled(&name)?;
+                        println!("✓ {} uninstalled", app.name);
+                        return Ok(());
                     }
-                }} else if let Some(ref n) = name { if p.update(n).is_ok() { println!("✓ {}", n); return Ok(()); } }
+                }
+            }
+            anyhow::bail!("no compatible package manager");
+        }
+        Commands::Update { all, name, dry_run } => {
+            let providers = providers::detect_providers(Some(&order));
+            if all {
+                for app in cache.get_installed()? {
+                    let mut done = false;
+                    for p in &providers {
+                        if let Some(cmd) = app.install_commands.get(p.name()) {
+                            let pkg = models::derive_package_name(cmd).unwrap_or(&app.name);
+                            if dry_run {
+                                println!("Would update {} via {} (package: {})", app.name, p.name(), pkg);
+                            } else {
+                                print!("Updating {}... ", app.name);
+                                println!("{}", if p.update(pkg).is_ok() { "✓" } else { "✗" });
+                            }
+                            done = true;
+                            break;
+                        }
+                    }
+                    if !done && !dry_run {
+                        println!("{}: no compatible provider", app.name);
+                    }
+                }
+            } else if let Some(n) = name {
+                let app = cache.get_app(&n)?;
+                let mut done = false;
+                for p in &providers {
+                    if let Some(cmd) = app.as_ref().and_then(|a| a.install_commands.get(p.name())) {
+                        let pkg = models::derive_package_name(cmd).unwrap_or(&n);
+                        if dry_run {
+                            println!("Would update {} via {} (package: {})", n, p.name(), pkg);
+                        } else if p.update(pkg).is_ok() {
+                            println!("✓ {}", n);
+                        }
+                        done = true;
+                        break;
+                    }
+                }
+                if !done {
+                    for p in &providers {
+                        if dry_run {
+                            println!("Would update {} via {}", n, p.name());
+                            return Ok(());
+                        }
+                        if p.update(&n).is_ok() {
+                            println!("✓ {}", n);
+                            return Ok(());
+                        }
+                    }
+                }
             }
         }
         Commands::ListInstalled => { for app in cache.get_installed()? { println!("{}", app.name); } }
@@ -101,11 +172,43 @@ fn run_cli(cmd: Commands) -> anyhow::Result<()> {
             if name.contains('/') || name.contains('\\') || name.contains("..") {
                 anyhow::bail!("invalid app name: must not contain path separators");
             }
-            let f = format!("{}.toml", name); std::fs::write(&f, &manifest::generate_template(&name))?; println!("✓ Created {}", f);
+            let f = format!("{}.toml", name); std::fs::write(&f, manifest::generate_template(&name))?; println!("✓ Created {}", f);
         }
 
         Commands::Sync => { cache.upsert_apps(&data::seed_apps())?; println!("✓ {} apps", cache.app_count()?); }
+        Commands::Doctor => {
+            println!("tui-store doctor");
+            println!();
+            println!("Environment");
+            println!("  OS:        {}", std::env::consts::OS);
+            let cfg = config::config_path();
+            println!("  Config:    {} ({})", cfg.display(), if cfg.exists() { "found" } else { "missing" });
+            println!("  Cache DB:  {}", cache::cache_path().display());
+            println!("  Catalog:   {} apps in cache ({} in seed data)", cache.app_count()?, data::seed_apps().len());
+            println!();
+            println!("Providers");
+            for (name, available, version) in providers::doctor_report() {
+                if available {
+                    match version {
+                        Some(v) => println!("  ✓ {:<10} {}", name, v),
+                        None => println!("  ✓ {:<10} on PATH (version probe failed)", name),
+                    }
+                } else {
+                    println!("  ✗ {:<10} not found on PATH", name);
+                }
+            }
+            println!();
+            println!("Config provider priority: {:?}", order);
+        }
         Commands::Tui => {}
+    }
+    Ok(())
+}
+
+fn run_shell(cmd: &str) -> anyhow::Result<()> {
+    let status = Command::new("bash").args(["-c", cmd]).status()?;
+    if !status.success() {
+        anyhow::bail!("command failed with exit code {:?}: {}", status.code(), cmd);
     }
     Ok(())
 }
@@ -227,7 +330,7 @@ fn run_tui() -> anyhow::Result<()> {
                     KeyCode::Char('y') | KeyCode::Enter => {
                         let action = state.confirm_msg.take();
                         state.switch_tab_mode();
-                        let is_uninstall = action.as_deref().map_or(false, |m| m.contains("Uninstall"));
+                        let is_uninstall = action.is_some_and(|m| m.contains("Uninstall"));
                         let app = match state.active_tab {
                             1 => state.results.get(state.selected_search).cloned(),
                             2 => state.installed.get(state.selected_installed).cloned(),
@@ -312,13 +415,11 @@ fn run_tui() -> anyhow::Result<()> {
                                 }
                             }
                         }
-                        KeyCode::Char(c) => {
-                            if state.query.len() < MAX_SEARCH_LEN {
-                                state.query.push(c);
-                                state.refresh_search(&cache);
-                                if let Some(app) = state.results.first().cloned() {
-                                    state.fetch_readme(&app);
-                                }
+                        KeyCode::Char(c) if state.query.len() < MAX_SEARCH_LEN => {
+                            state.query.push(c);
+                            state.refresh_search(&cache);
+                            if let Some(app) = state.results.first().cloned() {
+                                state.fetch_readme(&app);
                             }
                         }
                         _ => {}
@@ -371,10 +472,8 @@ fn run_tui() -> anyhow::Result<()> {
                                     }
                                     _ => {}
                                 }
-                            } else if state.active_tab == 2 || state.active_tab == 4 {
-                                if state.focus_pane == FocusPane::Right {
-                                    state.focus_pane = FocusPane::Left;
-                                }
+                            } else if (state.active_tab == 2 || state.active_tab == 4) && state.focus_pane == FocusPane::Right {
+                                state.focus_pane = FocusPane::Left;
                             }
                         }
                         KeyCode::Right | KeyCode::Char('l') => {
@@ -388,10 +487,8 @@ fn run_tui() -> anyhow::Result<()> {
                                     }
                                     _ => {}
                                 }
-                            } else if state.active_tab == 2 || state.active_tab == 4 {
-                                if state.focus_pane == FocusPane::Left {
-                                    state.focus_pane = FocusPane::Right;
-                                }
+                            } else if (state.active_tab == 2 || state.active_tab == 4) && state.focus_pane == FocusPane::Left {
+                                state.focus_pane = FocusPane::Right;
                             }
                         }
 
@@ -539,7 +636,7 @@ fn run_tui() -> anyhow::Result<()> {
                                     }
                                     state.detail_scroll = 0;
                                 }
-                                4 => if state.focus_pane == FocusPane::Left {
+                                4 if state.focus_pane == FocusPane::Left => {
                                     state.selected_favorite = 0;
                                     let mut fav_list: Vec<String> = state.favorites.iter().cloned().collect();
                                     fav_list.sort();
@@ -569,7 +666,7 @@ fn run_tui() -> anyhow::Result<()> {
                                     }
                                     state.detail_scroll = 0;
                                 }
-                                4 => if state.focus_pane == FocusPane::Left {
+                                4 if state.focus_pane == FocusPane::Left => {
                                     let mut fav_list: Vec<String> = state.favorites.iter().cloned().collect();
                                     fav_list.sort();
                                     state.selected_favorite = fav_list.len().saturating_sub(1);
@@ -884,7 +981,7 @@ struct TuiState {
     readme_cache: std::collections::HashMap<String, String>,
     readme_rx: Option<mpsc::Receiver<(String, String)>>,
     favorites: HashSet<String>,
-    history: Vec<(String, String, String, bool, String)>,
+    history: Vec<cache::HistoryEntry>,
     active_tab: usize,
     previous_tab: usize,
     focus_pane: FocusPane,
@@ -975,12 +1072,12 @@ impl TuiState {
                         #[cfg(not(windows))] { let _ = Command::new("kill").args(["-9", &child_id.to_string()]).status(); }
                     });
                     if let Some(out) = child.stdout.take() {
-                        for line in BufReader::new(out).lines().flatten() { let _ = tx.send(line); }
+                        for line in BufReader::new(out).lines().map_while(Result::ok) { let _ = tx.send(line); }
                     }
                     if let Some(err) = child.stderr.take() {
-                        for line in BufReader::new(err).lines().flatten() { let _ = tx.send(line); }
+                        for line in BufReader::new(err).lines().map_while(Result::ok) { let _ = tx.send(line); }
                     }
-                    let ok = match child.wait() { Ok(s) if s.success() => true, _ => false };
+                    let ok = matches!(child.wait(), Ok(s) if s.success());
                     let _ = tx.send(format!("__DONE__:{}:{}", ok, label));
                 }
                 Err(e) => {
@@ -1005,12 +1102,25 @@ impl TuiState {
     }
 
     fn run_uninstall_app(&mut self, app: &models::App, _cache: &Cache) {
-        for p in providers::detect_providers(Some(&self.provider_priority)) {
-            if let Some(cmd) = app.install_commands.get(p.name()) {
+        // Uninstall must run the *uninstall* command — previously this reused the
+        // install command, so "uninstall" re-installed the app.
+        let providers = providers::detect_providers(Some(&self.provider_priority));
+        for p in &providers {
+            if let Some(cmd) = app.uninstall_commands.get(p.name()) {
                 self.pending_app_id = Some(app.id.clone());
                 self.pending_is_install = false;
                 self.run_cmd_async(&format!("{} uninstall via {}", app.name, p.name()), cmd);
                 self.mode = Mode::Progress;
+                return;
+            }
+        }
+        // No uninstall command recorded (e.g. `go install` apps) — report why.
+        for p in &providers {
+            if app.install_commands.contains_key(p.name()) {
+                self.status = match p.name() {
+                    "go" => "✗ go install has no CLI uninstall — remove the binary from $GOPATH/bin manually".to_string(),
+                    _ => "✗ no uninstall command available for this provider".to_string(),
+                };
                 return;
             }
         }
@@ -1079,10 +1189,10 @@ impl TuiState {
                                 thread::spawn(move || { thread::sleep(CMD_TIMEOUT); let _ = _ktx.send("__TIMEOUT__".to_string()); #[cfg(windows)] { let _ = Command::new("taskkill").args(["/F", "/T", "/PID", &cid.to_string()]).status(); } });
 
                                 if let Some(out) = child.stdout.take() {
-                                    for line in BufReader::new(out).lines().flatten() { let _ = tx.send(line); }
+                                    for line in BufReader::new(out).lines().map_while(Result::ok) { let _ = tx.send(line); }
                                 }
                                 if let Some(err) = child.stderr.take() {
-                                    for line in BufReader::new(err).lines().flatten() { let _ = tx.send(line); }
+                                    for line in BufReader::new(err).lines().map_while(Result::ok) { let _ = tx.send(line); }
                                 }
                                 let _ = child.wait();
                             }
@@ -1238,7 +1348,7 @@ fn render(f: &mut Frame, state: &TuiState) {
 }
 
 fn render_header_tabs(f: &mut Frame, state: &TuiState, theme: &Theme, area: Rect) {
-    let tabs = vec![
+    let tabs = [
         "  HOME [1] ",
         "  BROWSE [2] ",
         "  INSTALLED [3] ",
@@ -2378,6 +2488,7 @@ mod tests {
             categories: vec!["Utilities".into()], keywords: vec![],
             platforms: vec!["linux".into(), "macos".into()], rating: 4.8, review_count: 100,
             verified: true, install_commands: [("brew".into(), "brew install bat".into())].into(),
+            uninstall_commands: [("brew".into(), "brew uninstall bat".into())].into(),
             icon_url: None, screenshots: vec![], version: "0.24.0".into(),
         }
     }

@@ -7,6 +7,9 @@ pub struct Cache {
     conn: Connection,
 }
 
+/// One row of install history: (app_id, app_name, action, success, created_at).
+pub type HistoryEntry = (String, String, String, bool, String);
+
 impl Cache {
     pub fn open() -> Result<Self> {
         let path = cache_path();
@@ -14,6 +17,10 @@ impl Cache {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(&path)?;
+        // WAL allows concurrent readers while async installs write; busy_timeout
+        // keeps short-lived lock contention from erroring out mid-operation.
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
         let cache = Cache { conn };
         cache.migrate()?;
         Ok(cache)
@@ -44,6 +51,7 @@ impl Cache {
                 review_count INTEGER NOT NULL DEFAULT 0,
                 verified    INTEGER NOT NULL DEFAULT 0,
                 install_commands TEXT NOT NULL DEFAULT '{}',
+                uninstall_commands TEXT NOT NULL DEFAULT '{}',
                 icon_url    TEXT,
                 screenshots TEXT NOT NULL DEFAULT '[]',
                 version     TEXT NOT NULL DEFAULT '',
@@ -84,6 +92,7 @@ impl Cache {
             ("review_count", "INTEGER NOT NULL DEFAULT 0"),
             ("verified", "INTEGER NOT NULL DEFAULT 0"),
             ("install_commands", "TEXT NOT NULL DEFAULT '{}'"),
+            ("uninstall_commands", "TEXT NOT NULL DEFAULT '{}'"),
             ("icon_url", "TEXT"),
             ("screenshots", "TEXT NOT NULL DEFAULT '[]'"),
             ("version", "TEXT NOT NULL DEFAULT ''"),
@@ -103,8 +112,8 @@ impl Cache {
             let mut stmt = self.conn.prepare(
                 "SELECT * FROM apps ORDER BY rating DESC"
             )?;
-            let apps = stmt.query_map([], |row| row_to_app(row))?
-                .filter_map(|r| r.ok())
+            let apps = stmt.query_map([], row_to_app)?
+                .filter_map(Result::ok)
                 .collect();
             return Ok(apps);
         }
@@ -127,9 +136,9 @@ impl Cache {
         let mut stmt = self.conn.prepare(&sql)?;
         let apps = stmt.query_map(
             rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
-            |row| row_to_app(row),
+            row_to_app,
         )?
-        .filter_map(|r| r.ok())
+        .filter_map(Result::ok)
         .collect();
         Ok(apps)
     }
@@ -138,7 +147,7 @@ impl Cache {
         let mut stmt = self.conn.prepare(
             "SELECT * FROM apps WHERE id = ?1"
         )?;
-        let mut rows = stmt.query_map([id], |row| row_to_app(row))?;
+        let mut rows = stmt.query_map([id], row_to_app)?;
         match rows.next() {
             Some(Ok(app)) => Ok(Some(app)),
             _ => Ok(None),
@@ -149,8 +158,8 @@ impl Cache {
         let mut stmt = self.conn.prepare(
             "SELECT * FROM apps WHERE installed = 1"
         )?;
-        let apps = stmt.query_map([], |row| row_to_app(row))?
-            .filter_map(|r| r.ok())
+        let apps = stmt.query_map([], row_to_app)?
+            .filter_map(Result::ok)
             .collect();
         Ok(apps)
     }
@@ -163,8 +172,8 @@ impl Cache {
             tx.execute(
                 "INSERT INTO apps (id, name, summary, description, homepage, author,
                     license, categories, keywords, platforms, rating, review_count,
-                    verified, install_commands, icon_url, screenshots, version)
-                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                    verified, install_commands, uninstall_commands, icon_url, screenshots, version)
+                VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 rusqlite::params![
                     app.id, app.name, app.summary, app.description, app.homepage,
                     app.author, app.license, serde_json::to_string(&app.categories).unwrap(),
@@ -172,6 +181,7 @@ impl Cache {
                     serde_json::to_string(&app.platforms).unwrap(),
                     app.rating, app.review_count, app.verified as i32,
                     serde_json::to_string(&app.install_commands).unwrap(),
+                    serde_json::to_string(&app.uninstall_commands).unwrap(),
                     app.icon_url, serde_json::to_string(&app.screenshots).unwrap(),
                     app.version,
                 ],
@@ -291,7 +301,7 @@ impl Cache {
         Ok(())
     }
 
-    pub fn get_history(&self) -> Result<Vec<(String, String, String, bool, String)>> {
+    pub fn get_history(&self) -> Result<Vec<HistoryEntry>> {
         let mut stmt = self.conn.prepare(
             "SELECT app_id, app_name, action, success, created_at FROM install_history ORDER BY id DESC LIMIT 50"
         )?;
@@ -303,7 +313,7 @@ impl Cache {
             let created_at: String = r.get(4)?;
             Ok((app_id, app_name, action, success, created_at))
         })?
-        .filter_map(|r| r.ok())
+        .filter_map(Result::ok)
         .collect();
         Ok(rows)
     }
@@ -359,13 +369,14 @@ fn row_to_app(row: &rusqlite::Row) -> rusqlite::Result<App> {
         review_count: row.get("review_count")?,
         verified: row.get::<_, i32>("verified")? != 0,
         install_commands: serde_json::from_str(&row.get::<_, String>("install_commands")?).unwrap_or_default(),
+        uninstall_commands: serde_json::from_str(&row.get::<_, String>("uninstall_commands")?).unwrap_or_default(),
         icon_url: row.get("icon_url")?,
         screenshots: serde_json::from_str(&row.get::<_, String>("screenshots")?).unwrap_or_default(),
         version: row.get::<_, Option<String>>("version")?.unwrap_or_default(),
     })
 }
 
-fn cache_path() -> PathBuf {
+pub fn cache_path() -> PathBuf {
     let base = dirs::cache_dir()
         .unwrap_or_else(|| PathBuf::from("."));
     base.join("tui-store").join("apps.db")
@@ -390,8 +401,8 @@ mod tests {
             repository: None, author: "t".into(), license: "MIT".into(),
             categories: vec!["Utilities".into()], keywords: vec![name.into()],
             platforms: vec!["linux".into()], rating: 3.0, review_count: 1,
-            verified: false, install_commands: HashMap::new(), icon_url: None,
-            screenshots: vec![], version: "1.0.0".into(),
+            verified: false, install_commands: HashMap::new(), uninstall_commands: HashMap::new(),
+            icon_url: None, screenshots: vec![], version: "1.0.0".into(),
         }
     }
 

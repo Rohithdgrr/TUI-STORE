@@ -59,12 +59,24 @@
 - [x] `validate_cmd` — dangerous character rejection
 - [x] `validate_path` — traversal/tilde rejection
 - [x] Input length limits
+- [x] `--dry-run` — prints the exact command without executing
+- [x] SQLite WAL mode + busy timeout for concurrent writes
+
+### Install / Uninstall correctness
+- [x] Uninstall uses the *uninstall* command (derived per provider, or explicit `[uninstall]` in manifests)
+- [x] `[uninstall]` manifest table support (explicit overrides derived)
 
 ### CLI
 - [x] `search`, `install`, `uninstall`, `update`, `list-installed`
+- [x] `--dry-run` on `install` / `uninstall` / `update`
+- [x] `doctor` — environment + provider diagnostics
 - [x] `publish`, `init` — manifest workflow
 - [x] `sync` — cache refresh
 - [x] `help` — keybinding reference
+
+### Testing
+- [x] 60 unit tests (cache, models, providers, manifests, validation)
+- [x] Clean clippy (`cargo clippy --all-targets -- -D warnings`) + format
 
 ### Configuration
 - [x] TOML config file with environment overrides
@@ -74,10 +86,6 @@
 - [x] Manifest scaffolding (`tui-store init`)
 - [x] Manifest validation (`tui-store publish`)
 - [x] Path and command safety checks
-
-### Testing
-- [x] 33 unit tests (cache, models, providers, validation)
-- [x] Clean clippy + format
 
 ## In Progress
 
